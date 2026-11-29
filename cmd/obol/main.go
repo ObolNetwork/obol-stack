@@ -279,7 +279,7 @@ func newRootCommand(cfg *config.Config) *cli.Command {
 					{
 						Name:      "install",
 						Usage:     "Install a Helm chart as an application",
-						ArgsUsage: "<chart-reference>",
+						ArgsUsage: "<chart-reference | path>",
 						Description: `Install a Helm chart as a managed application.
 
 Supported chart reference formats:
@@ -288,6 +288,16 @@ Supported chart reference formats:
   repo/chart@version  Specific version (e.g., obol/dv-pod@0.24.0)
   https://.../*.tgz   Direct URL to chart archive
   oci://...           OCI registry reference
+  ./dir, ../dir, /abs/dir, ~/dir
+                      A chart directory on this machine (an unreleased chart);
+                      anything starting with ".", "/" or "~" is a local path
+  ./chart.tgz         A packaged chart archive on this machine (a bare
+                      name.tgz counts when the file exists)
+
+A local chart is deployed from its path as it is at every sync: helmfile.yaml
+records the absolute path with no version, and its name and version come from
+its Chart.yaml (--version must match it). 'obol app upgrade' re-reads it.
+To install a directory that looks like repo/chart, prefix it: ./charts/dv-pod.
 
 The deployment lives in namespace <name>-<id> and the helm release defaults to
 <name>-<id> too (--namespace and --release override them). values.yaml holds only your
@@ -298,6 +308,7 @@ with helm: --namespace dv-pod --release my-dv-pod --adopt.
 
 Examples:
   obol app install obol/dv-pod@0.24.0 --name dv-pod --id hoodi --set network=hoodi --values my-dv.yaml
+  obol app install ~/helm-charts/charts/dv-pod --id hoodi-test --set network=hoodi
   obol app install bitnami/redis
   obol app install https://charts.bitnami.com/bitnami/redis-19.0.0.tgz
   obol app install oci://registry-1.docker.io/bitnamicharts/redis --name mydb --id production
@@ -310,7 +321,7 @@ Find charts at https://artifacthub.io`,
 							},
 							&cli.StringFlag{
 								Name:  "version",
-								Usage: "Chart version (defaults to latest)",
+								Usage: "Chart version (defaults to latest; for a local chart it must equal its Chart.yaml version)",
 							},
 							&cli.StringFlag{
 								Name:  "id",
@@ -349,7 +360,8 @@ Find charts at https://artifacthub.io`,
 									"  obol app install bitnami/redis\n" +
 									"  obol app install bitnami/postgresql@15.0.0\n" +
 									"  obol app install https://charts.bitnami.com/bitnami/redis-19.0.0.tgz\n" +
-									"  obol app install oci://registry-1.docker.io/bitnamicharts/redis\n\n" +
+									"  obol app install oci://registry-1.docker.io/bitnamicharts/redis\n" +
+									"  obol app install ./charts/dv-pod\n\n" +
 									"Find charts at https://artifacthub.io")
 							}
 
@@ -424,13 +436,17 @@ drift check; a refused sync restores the old version). values.yaml is not
 changed. Warns when values.yaml is a pre-v0.19 full copy of the old chart's
 defaults, whose image tags would stay pinned.
 
-Example:
-  obol app upgrade dv-pod/hoodi --version 0.24.0`,
+An app installed from a local chart needs no --version: upgrade re-reads the
+chart at its path, reports the deployed and new Chart.yaml versions, and syncs.
+--version on a local app is only accepted when it equals that Chart.yaml version.
+
+Examples:
+  obol app upgrade dv-pod/hoodi --version 0.24.0
+  obol app upgrade dv-pod/hoodi-test`,
 						Flags: []cli.Flag{
 							&cli.StringFlag{
-								Name:     "version",
-								Usage:    "Target chart version",
-								Required: true,
+								Name:  "version",
+								Usage: "Target chart version (required unless the app uses a local chart)",
 							},
 							&cli.BoolFlag{
 								Name:  "force",

@@ -110,6 +110,16 @@ func PrintSellHint(cfg *config.Config, u *ui.UI, deploymentIdentifier string) {
 		return
 	}
 
+	// A local chart is judged by the name in its Chart.yaml as it is now,
+	// so a renamed directory or archive (or a Chart.yaml edited since
+	// install) can't slip a dv-pod past the deny list. Unreadable → no hint.
+	if meta.Local() {
+		lc, err := loadLocalChart(meta.ChartPath)
+		if err != nil || unsellableChart(lc.Name) {
+			return
+		}
+	}
+
 	out, err := kubectl(cfg, nil, "get", "services", "-n", meta.Namespace,
 		"-o", `jsonpath={range .items[*]}{.metadata.name}{" "}{range .spec.ports[*]}{.port}{","}{end}{"\n"}{end}`)
 	if err != nil {

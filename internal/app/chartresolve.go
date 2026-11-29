@@ -141,6 +141,8 @@ func showValuesCommand(chart *ChartReference) string {
 		}
 
 		return cmd
+	case FormatLocal:
+		return "obol helm show values " + chart.ChartURL
 	case FormatOCI:
 		cmd := "obol helm show values " + chart.ChartURL
 		if chart.Version != "" {
@@ -176,6 +178,9 @@ func pullChart(cfg *config.Config, chart *ChartReference) (*pulledChart, error) 
 		args = []string{"pull", chart.ChartURL}
 	case FormatRepoChart:
 		args = []string{"pull", chart.ChartName, "--repo", chart.RepoURL}
+	default:
+		cleanup()
+		return nil, errors.New("local charts are read in place, not pulled")
 	}
 
 	if chart.Version != "" && chart.Format != FormatURL {

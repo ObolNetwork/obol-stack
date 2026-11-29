@@ -69,7 +69,14 @@ type podList struct {
 			} `json:"ownerReferences"`
 		} `json:"metadata"`
 		Status struct {
-			Phase      string `json:"phase"`
+			Phase                 string `json:"phase"`
+			InitContainerStatuses []struct {
+				State struct {
+					Terminated *struct {
+						ExitCode int `json:"exitCode"`
+					} `json:"terminated"`
+				} `json:"state"`
+			} `json:"initContainerStatuses"`
 			Conditions []struct {
 				Type   string `json:"type"`
 				Status string `json:"status"`
@@ -81,6 +88,9 @@ type podList struct {
 // stuckPod is a StatefulSet pod still on an old revision that is not Ready.
 type stuckPod struct {
 	Name, StatefulSet, Phase string
+	// Init is kubectl's status for a pod whose init containers haven't
+	// finished ("Init:2/6"); empty once they have.
+	Init string
 }
 
 // errRolloutPending: a StatefulSet controller has not caught up with the
@@ -164,7 +174,21 @@ func stuckStatefulSetPods(run Kubectl, namespace string, opts Options) ([]stuckP
 		}
 
 		if !ready && (!opts.InitOnly || initializing) {
-			stuck = append(stuck, stuckPod{Name: p.Metadata.Name, StatefulSet: owner, Phase: p.Status.Phase})
+			pod := stuckPod{Name: p.Metadata.Name, StatefulSet: owner, Phase: p.Status.Phase}
+
+			if initializing {
+				done := 0
+
+				for _, c := range p.Status.InitContainerStatuses {
+					if c.State.Terminated != nil && c.State.Terminated.ExitCode == 0 {
+						done++
+					}
+				}
+
+				pod.Init = fmt.Sprintf("Init:%d/%d", done, len(p.Status.InitContainerStatuses))
+			}
+
+			stuck = append(stuck, pod)
 		}
 	}
 
@@ -216,8 +240,13 @@ func Unstick(run Kubectl, u *ui.UI, namespace string, opts Options) {
 	}
 
 	for _, p := range stuck {
-		u.Warnf("%s/%s is not Ready and still runs the old spec (%s), so the StatefulSet will not replace it; deleting it so it is recreated from the new one (its volume is kept)",
-			namespace, p.Name, p.Phase)
+		if p.Init != "" {
+			u.Warnf("%s/%s is still initializing (%s) on the old spec, so the StatefulSet won't replace it; deleting it so it's recreated from the new one (its volume is kept)",
+				namespace, p.Name, p.Init)
+		} else {
+			u.Warnf("%s/%s is not Ready and still runs the old spec (%s), so the StatefulSet won't replace it; deleting it so it's recreated from the new one (its volume is kept)",
+				namespace, p.Name, p.Phase)
+		}
 
 		if _, err := run("delete", "pod", "-n", namespace, p.Name, "--wait=false"); err != nil {
 			u.Warnf("Could not delete %s/%s: %v\n  Run: obol kubectl -n %s delete pod %s", namespace, p.Name, err, namespace, p.Name)

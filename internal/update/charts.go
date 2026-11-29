@@ -97,7 +97,7 @@ func CheckChartVersions(cfg *config.Config) ([]ChartStatus, error) {
 
 	for _, rel := range uniqueReleases {
 		// Skip local charts
-		if strings.HasPrefix(rel.Chart, "./") || strings.HasPrefix(rel.Chart, "/") {
+		if chartIsLocalPath(rel.Chart) {
 			statuses = append(statuses, ChartStatus{
 				Chart:  rel.Chart,
 				Pinned: "-",
@@ -258,7 +258,7 @@ func upgradeOneHelmfile(helmfilePath, helmBinary, kubeconfigPath string, major b
 			}
 		}
 
-		if chartValue == "" || strings.HasPrefix(chartValue, "./") || strings.HasPrefix(chartValue, "/") {
+		if chartValue == "" || chartIsLocalPath(chartValue) {
 			continue
 		}
 
@@ -333,6 +333,13 @@ func upgradeOneHelmfile(helmfilePath, helmBinary, kubeconfigPath string, major b
 	}
 
 	return bumps, nil
+}
+
+// chartIsLocalPath reports a helmfile chart: that is a path on disk (an
+// obol app installed from a local chart, or a hand-edited one); those have
+// no repository to look a newer version up in.
+func chartIsLocalPath(chart string) bool {
+	return strings.HasPrefix(chart, "./") || strings.HasPrefix(chart, "../") || strings.HasPrefix(chart, "/")
 }
 
 // collectHelmfiles returns all helmfile paths to check: the defaults helmfile

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -51,25 +52,47 @@ var newArtifactHubResolver = func() func(string) (*ChartInfo, error) {
 func Install(cfg *config.Config, u *ui.UI, chartRef string, opts InstallOptions) error {
 	u.Infof("Installing application from: %s", chartRef)
 
-	// 1. Parse chart reference
-	chart, err := ParseChartReference(chartRef)
-	if err != nil {
-		return err
-	}
+	// 1. Parse chart reference. A local path (./dir, /abs/dir, ~/dir,
+	// x.tgz) is read in place; its name and version come from Chart.yaml.
+	var (
+		chart *ChartReference
+		local *localChart
+		err   error
+	)
 
-	if opts.Version != "" {
-		chart.Version = opts.Version
+	if isLocalChartRef(chartRef) {
+		chart, local, err = newLocalChartReference(chartRef, opts.Version)
+		if err != nil {
+			return err
+		}
+
+		u.Detail("Local chart", localChartLabel(local))
+	} else {
+		chart, err = ParseChartReference(chartRef)
+		if err != nil {
+			return withLocalPathHint(err, chartRef)
+		}
+
+		if opts.Version != "" {
+			chart.Version = opts.Version
+		}
 	}
 
 	// 2. Resolve repo/chart: local helm repo alias → built-in alias → ArtifactHub
 	if chart.NeedsResolution() {
 		source, err := resolveRepoChart(cfg, chart, newArtifactHubResolver())
 		if err != nil {
-			return err
+			return withLocalPathHint(err, chartRef)
 		}
 
 		u.Detail("Resolved", fmt.Sprintf("%s/%s version %s (via %s)", chart.RepoName, chart.ChartName, chart.Version, source))
 		u.Detail("Repository URL", chart.RepoURL)
+	}
+
+	// The reference to repeat in hints: a local chart's absolute path.
+	installRef := chartRef
+	if local != nil {
+		installRef = local.Path
 	}
 
 	// 3. Determine app name and ID
@@ -173,7 +196,7 @@ func Install(cfg *config.Config, u *ui.UI, chartRef string, opts InstallOptions)
 				"  - keep managing it with helm: obol helm upgrade %s <chart> -n %s ...\n"+
 				"  - or let obol app take it over, seeding values.yaml from the release:\n"+
 				"      obol app install %s --name %s --id %s --namespace %s --release %s --adopt",
-				release, namespace, live.Revision, release, namespace, chartRef, appName, id, namespace, release)
+				release, namespace, live.Revision, release, namespace, installRef, appName, id, namespace, release)
 		case live != nil:
 			values, err := helmCluster(cfg, "get", "values", release, "-n", namespace, "-o", "yaml")
 			if err != nil {
@@ -188,17 +211,26 @@ func Install(cfg *config.Config, u *ui.UI, chartRef string, opts InstallOptions)
 		}
 	}
 
-	// 7. Pull the chart (validates it and reads its Obol Stack example values)
-	u.Info("Fetching chart...")
+	// 7. Pull the chart (validates it and reads its Obol Stack example
+	// values); a local chart was read in step 1.
+	var stackExample []byte
 
-	pulled, err := pullChart(cfg, chart)
-	if err != nil {
-		return fmt.Errorf("failed to fetch chart: %w", err)
-	}
-	defer pulled.cleanup()
+	if local != nil {
+		stackExample = local.exampleValues
+	} else {
+		u.Info("Fetching chart...")
 
-	if chart.Version == "" {
-		chart.Version = pulled.chartVersion()
+		pulled, err := pullChart(cfg, chart)
+		if err != nil {
+			return fmt.Errorf("failed to fetch chart: %w", err)
+		}
+		defer pulled.cleanup()
+
+		if chart.Version == "" {
+			chart.Version = pulled.chartVersion()
+		}
+
+		stackExample = pulled.stackExampleValues()
 	}
 
 	// 8. Build values.yaml: overrides only
@@ -209,8 +241,8 @@ func Install(cfg *config.Config, u *ui.UI, chartRef string, opts InstallOptions)
 	case adoptedValues != nil:
 		base = adoptedValues
 		baseNote = fmt.Sprintf("Seeded from helm release %s (revision %d) when obol app adopted it.", release, adoptedRevision)
-	case pulled.stackExampleValues() != nil:
-		base = pulled.stackExampleValues()
+	case stackExample != nil:
+		base = stackExample
 		baseNote = "Started from the chart's " + stackExampleValuesPath + " (Obol Stack settings)."
 
 		u.Detail("Values", "starting from the chart's "+stackExampleValuesPath)
@@ -263,12 +295,17 @@ func Install(cfg *config.Config, u *ui.UI, chartRef string, opts InstallOptions)
 	meta := &AppMeta{
 		Release:            release,
 		Namespace:          namespace,
-		ChartRef:           chartRef,
+		ChartRef:           installRef,
 		ChartName:          chart.ChartName,
 		ValuesMode:         ValuesModeOverrides,
 		ValuesChartVersion: chart.Version,
 		SyncedRevision:     max(adoptedRevision, carriedRevision),
 	}
+	if local != nil {
+		meta.ChartSource = ChartSourceLocal
+		meta.ChartPath = local.Path
+	}
+
 	if err := saveAppMeta(deploymentDir, meta); err != nil {
 		return fail(fmt.Errorf("failed to write %s: %w", metaFileName, err))
 	}
@@ -288,6 +325,17 @@ func Install(cfg *config.Config, u *ui.UI, chartRef string, opts InstallOptions)
 	u.Printf("To deploy, run: obol app sync %s/%s", appName, id)
 
 	return nil
+}
+
+// withLocalPathHint adds a hint to a failed remote lookup when the
+// reference is also a chart directory here: such references always resolve
+// as repo/chart, so the local one needs a ./ prefix.
+func withLocalPathHint(err error, ref string) error {
+	if st, serr := os.Stat(filepath.Join(ref, "Chart.yaml")); serr == nil && st.Mode().IsRegular() {
+		return fmt.Errorf("%w\nThere is a chart directory %s here; to install it, run: obol app install ./%s", err, ref, filepath.Clean(ref))
+	}
+
+	return err
 }
 
 // valuesHeader is the comment block at the top of a new values.yaml.
@@ -324,6 +372,19 @@ releases:
     values:
       - values.yaml
 `
+	case FormatLocal:
+		// A chart on disk, deployed as it is at the path: no version pin.
+		tmpl = `# Installed from: {{ .Original }}
+# Local chart: {{ .ChartName }} {{ .Version }} when installed. Sync deploys whatever is at this path.
+
+releases:
+  - name: {{ .Release }}
+    namespace: {{ .Namespace }}
+    createNamespace: true
+    chart: {{ .ChartQuoted }}
+    values:
+      - values.yaml
+`
 	case FormatRepoChart:
 		// Repository reference (helmfile handles repo inline)
 		tmpl = `# Installed from: {{ .Original }}
@@ -343,6 +404,17 @@ releases:
 `
 	}
 
+	if tmpl == "" {
+		return fmt.Errorf("unsupported chart reference %s", chart.Original)
+	}
+
+	// JSON strings are valid YAML double-quoted scalars, so any path
+	// (spaces, '#', ': ') stays one value.
+	chartQuoted, err := json.Marshal(chart.ChartURL)
+	if err != nil {
+		return err
+	}
+
 	data := map[string]any{
 		"Original":  chart.Original,
 		"ChartURL":  chart.ChartURL,
@@ -353,6 +425,7 @@ releases:
 		"Release":   release,
 		"Namespace": namespace,
 	}
+	data["ChartQuoted"] = string(chartQuoted)
 
 	t, err := template.New("helmfile").Parse(tmpl)
 	if err != nil {
@@ -433,6 +506,19 @@ func SyncWithOptions(cfg *config.Config, u *ui.UI, deploymentIdentifier string, 
 	meta, err := loadAppMeta(deploymentDir, appName, id)
 	if err != nil {
 		return err
+	}
+
+	// A local chart is deployed from its path: it must still be there, and
+	// its Chart.yaml name (not the directory name) is what gets recorded.
+	if meta.Local() {
+		lc, err := loadLocalChart(meta.ChartPath)
+		if err != nil {
+			return missingLocalChartError(deploymentIdentifier, meta.ChartPath, err)
+		}
+
+		meta.ChartName = lc.Name
+
+		u.Detail("Chart", localChartLabel(lc))
 	}
 
 	u.Detail("Deployment directory", deploymentDir)
@@ -603,94 +689,165 @@ func parseDeploymentIdentifier(identifier string) (appName, id string, err error
 	return "", "", errors.New("please use <app>/<id> format (e.g., postgresql/eager-fox)")
 }
 
+// AppListEntry is one deployment in `obol app list -o json`.
+type AppListEntry struct {
+	App       string `json:"app"`
+	ID        string `json:"id"`
+	Release   string `json:"release,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	// Chart is the chart name (Chart.yaml name for a local chart).
+	Chart    string `json:"chart,omitempty"`
+	ChartRef string `json:"chart_ref,omitempty"`
+	// Version is the chart version in helmfile.yaml, or the Chart.yaml
+	// version at the path for a local chart.
+	Version string `json:"version,omitempty"`
+	// Source is local, repo, url or oci.
+	Source string `json:"source,omitempty"`
+	// Path is a local chart's absolute path.
+	Path string `json:"path,omitempty"`
+	// Error says why the deployment or its local chart can't be read.
+	Error string `json:"error,omitempty"`
+}
+
+// chartSourceOf classifies a helmfile chart field.
+func chartSourceOf(chart string) string {
+	switch {
+	case chart == "":
+		return ""
+	case isLocalChartField(chart):
+		return ChartSourceLocal
+	case strings.HasPrefix(chart, "oci://"):
+		return "oci"
+	case strings.Contains(chart, "://"):
+		return "url"
+	default:
+		return "repo"
+	}
+}
+
+// listEntry reads one deployment directory for List.
+func listEntry(dir, appName, id string) AppListEntry {
+	e := AppListEntry{App: appName, ID: id}
+
+	info, err := ParseHelmfile(dir)
+	if err != nil {
+		e.Error = "no helmfile.yaml"
+		return e
+	}
+
+	e.ChartRef, e.Version, e.Source = info.ChartRef, info.Version, chartSourceOf(info.Chart)
+
+	meta, err := loadAppMeta(dir, appName, id)
+	if err != nil {
+		e.Error = err.Error()
+		return e
+	}
+
+	e.Release, e.Namespace, e.Chart = meta.Release, meta.Namespace, meta.ChartName
+
+	if meta.Local() {
+		e.Source, e.Path = ChartSourceLocal, meta.ChartPath
+
+		lc, err := loadLocalChart(meta.ChartPath)
+		if err != nil {
+			e.Error = err.Error()
+			return e
+		}
+
+		e.Chart, e.Version, e.Path = lc.Name, lc.Version, lc.Path
+	}
+
+	return e
+}
+
 // List displays installed applications
 func List(cfg *config.Config, u *ui.UI, opts ListOptions) error {
 	appsDir := filepath.Join(cfg.ConfigDir, "applications")
 
-	// Check if applications directory exists
-	if _, err := os.Stat(appsDir); os.IsNotExist(err) {
+	var entries []AppListEntry
+
+	if apps, err := os.ReadDir(appsDir); err == nil {
+		for _, appDir := range apps {
+			if !appDir.IsDir() {
+				continue
+			}
+
+			deployments, err := os.ReadDir(filepath.Join(appsDir, appDir.Name()))
+			if err != nil {
+				continue
+			}
+
+			for _, deployment := range deployments {
+				if deployment.IsDir() {
+					dir := filepath.Join(appsDir, appDir.Name(), deployment.Name())
+					entries = append(entries, listEntry(dir, appDir.Name(), deployment.Name()))
+				}
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to read applications directory: %w", err)
+	}
+
+	if u.IsJSON() {
+		if entries == nil {
+			entries = []AppListEntry{}
+		}
+
+		return u.JSON(entries)
+	}
+
+	if len(entries) == 0 {
 		u.Print("No applications installed")
 		u.Blank()
 		u.Print("To install an application:")
 		u.Print("  obol app install bitnami/redis")
 		u.Print("  obol app install https://charts.bitnami.com/bitnami/redis-19.0.0.tgz")
+		u.Print("  obol app install ./my-chart")
 		u.Blank()
 		u.Print("Find charts at https://artifacthub.io")
 
 		return nil
 	}
 
-	// Walk through applications directory
-	apps, err := os.ReadDir(appsDir)
-	if err != nil {
-		return fmt.Errorf("failed to read applications directory: %w", err)
-	}
-
-	if len(apps) == 0 {
-		u.Print("No applications installed")
-		return nil
-	}
-
 	u.Bold("Installed applications:")
 	u.Blank()
 
-	count := 0
+	for _, e := range entries {
+		dir := filepath.Join(appsDir, e.App, e.ID)
 
-	for _, appDir := range apps {
-		if !appDir.IsDir() {
-			continue
-		}
+		switch {
+		case e.Source == ChartSourceLocal && e.Error != "":
+			u.Printf("  %s/%s (chart: local %s, unreadable: %s)", e.App, e.ID, e.Path, e.Error)
+		case e.Error != "":
+			u.Printf("  %s/%s", e.App, e.ID)
+		case opts.Verbose:
+			u.Printf("  %s/%s", e.App, e.ID)
 
-		appName := appDir.Name()
-		appPath := filepath.Join(appsDir, appName)
-
-		// List deployments for this app
-		deployments, err := os.ReadDir(appPath)
-		if err != nil {
-			continue
-		}
-
-		for _, deployment := range deployments {
-			if !deployment.IsDir() {
-				continue
-			}
-
-			id := deployment.Name()
-			deploymentPath := filepath.Join(appPath, id)
-
-			// Parse helmfile for chart info
-			info, err := ParseHelmfile(deploymentPath)
-			if err != nil {
-				// Helmfile not found - show basic info
-				u.Printf("  %s/%s", appName, id)
-
-				count++
-
-				continue
-			}
-
-			// Show deployment info
-			if opts.Verbose {
-				u.Printf("  %s/%s", appName, id)
-				u.Detail("    Chart", info.ChartRef)
-				u.Detail("    Version", info.Version)
-
-				if modTime, err := GetHelmfileModTime(deploymentPath); err == nil {
-					u.Detail("    Modified", modTime)
-				}
-
-				u.Blank()
+			if e.Source == ChartSourceLocal {
+				u.Detail("    Chart", e.Chart+" (local)")
+				u.Detail("    Path", e.Path)
 			} else {
-				u.Printf("  %s/%s (chart: %s, version: %s)",
-					appName, id, info.ChartRef, info.Version)
+				u.Detail("    Chart", e.ChartRef)
 			}
 
-			count++
+			u.Detail("    Version", e.Version)
+			u.Detail("    Release", e.Release)
+			u.Detail("    Namespace", e.Namespace)
+
+			if modTime, err := GetHelmfileModTime(dir); err == nil {
+				u.Detail("    Modified", modTime)
+			}
+
+			u.Blank()
+		case e.Source == ChartSourceLocal:
+			u.Printf("  %s/%s (chart: %s %s (local: %s))", e.App, e.ID, e.Chart, e.Version, e.Path)
+		default:
+			u.Printf("  %s/%s (chart: %s, version: %s)", e.App, e.ID, e.ChartRef, e.Version)
 		}
 	}
 
 	u.Blank()
-	u.Printf("Total: %d application deployment(s)", count)
+	u.Printf("Total: %d application deployment(s)", len(entries))
 
 	return nil
 }

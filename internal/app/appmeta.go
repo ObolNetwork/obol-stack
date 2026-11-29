@@ -39,6 +39,12 @@ type AppMeta struct {
 	Namespace string `yaml:"namespace"`
 	ChartRef  string `yaml:"chartRef,omitempty"`
 	ChartName string `yaml:"chartName,omitempty"`
+	// ChartSource is ChartSourceLocal for a chart installed from a
+	// directory or .tgz on disk (ChartPath); empty for repo, URL and OCI
+	// charts.
+	ChartSource string `yaml:"chartSource,omitempty"`
+	// ChartPath is the absolute path of a local chart.
+	ChartPath string `yaml:"chartPath,omitempty"`
 	// ValuesMode is ValuesModeOverrides or ValuesModeFullDefaults.
 	ValuesMode string `yaml:"valuesMode"`
 	// ValuesChartVersion is the chart version values.yaml was generated
@@ -58,6 +64,9 @@ type AppMeta struct {
 
 // Legacy reports whether this deployment predates obol-app.yaml.
 func (m *AppMeta) Legacy() bool { return m.legacy }
+
+// Local reports whether the app deploys a chart from a path on disk.
+func (m *AppMeta) Local() bool { return m.ChartSource == ChartSourceLocal }
 
 func deploymentDirFor(cfg *config.Config, appName, id string) string {
 	return filepath.Join(cfg.ConfigDir, "applications", appName, id)
@@ -98,7 +107,27 @@ func loadAppMeta(dir, appName, id string) (*AppMeta, error) {
 			meta.ChartRef = info.ChartRef
 		}
 
-		if meta.ChartName == "" {
+		// helmfile.yaml's chart: is what deploys, so a path there (written
+		// by a local install, or hand-edited to one) makes the app local.
+		if isLocalChartField(info.Chart) {
+			meta.ChartSource = ChartSourceLocal
+
+			chartPath := info.Chart
+			if !filepath.IsAbs(chartPath) {
+				chartPath = filepath.Join(dir, chartPath) // helmfile resolves it from its own dir
+			}
+
+			meta.ChartPath = filepath.Clean(chartPath)
+		} else if meta.ChartSource == ChartSourceLocal {
+			// obol-app.yaml says local but helmfile.yaml now names a repo
+			// chart: helmfile.yaml wins.
+			meta.ChartSource, meta.ChartPath = "", ""
+		}
+
+		// A local chart's directory or file name says nothing about the
+		// chart: its name comes from Chart.yaml (recorded at install, and
+		// re-read where it matters: sell hints, sync, list).
+		if meta.ChartName == "" && !meta.Local() {
 			meta.ChartName = chartNameFromRef(info.Chart)
 		}
 

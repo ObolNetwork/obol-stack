@@ -58,6 +58,13 @@ func ResumeAll(cfg *config.Config, u *ui.UI) {
 	u.Infof("Re-deploying %d app(s) with a missing or failed release: %s", len(toSync), strings.Join(toSync, ", "))
 
 	for _, id := range toSync {
+		if chartPath, err := missingLocalChart(cfg, id); err != nil {
+			u.Warnf("Skipping app %s: its local chart %s can't be read (%v). Restore it, or reinstall: obol app install <path> --name <app> --id <id> --force",
+				id, chartPath, err)
+
+			continue
+		}
+
 		if err := Sync(cfg, u, id); err != nil {
 			u.Warnf("Could not re-sync app %s (run 'obol app sync %s' to retry): %v", id, id, err)
 		}
@@ -78,4 +85,25 @@ func resumeState(cfg *config.Config, identifier string) (*releaseState, error) {
 	}
 
 	return liveRelease(cfg, meta.Namespace, meta.Release)
+}
+
+// missingLocalChart returns the chart path and the read error of an app
+// installed from a local chart whose path is gone or no longer a chart;
+// "", nil for every other app.
+func missingLocalChart(cfg *config.Config, identifier string) (string, error) {
+	appName, id, err := parseDeploymentIdentifier(identifier)
+	if err != nil {
+		return "", nil //nolint:nilerr // Sync reports a bad identifier
+	}
+
+	meta, err := loadAppMeta(deploymentDirFor(cfg, appName, id), appName, id)
+	if err != nil || !meta.Local() {
+		return "", nil //nolint:nilerr // Sync reports unreadable metadata
+	}
+
+	if _, err := loadLocalChart(meta.ChartPath); err != nil {
+		return meta.ChartPath, err
+	}
+
+	return "", nil
 }
