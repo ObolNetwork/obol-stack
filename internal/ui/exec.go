@@ -22,6 +22,18 @@ type ExecConfig struct {
 	// to the terminal. Use this for commands that may prompt for input (e.g. sudo).
 	// Disables spinner and output capture.
 	Interactive bool
+
+	// AfterRun, when set, is called with the command's error as soon as the
+	// command exits, before Exec prints its result line or dumps captured
+	// output. Use it to persist state that must not depend on the terminal
+	// still being there (a closed pipe kills the process on the next write).
+	AfterRun func(err error)
+}
+
+func (cfg ExecConfig) afterRun(err error) {
+	if cfg.AfterRun != nil {
+		cfg.AfterRun(err)
+	}
 }
 
 // Exec runs a subprocess with output capture and spinner.
@@ -90,6 +102,8 @@ func (u *UI) execInteractive(cfg ExecConfig) error {
 	}
 
 	err := cfg.Cmd.Run()
+	cfg.afterRun(err)
+
 	if err == nil {
 		u.Successf("%s", cfg.Name)
 	} else {
@@ -106,7 +120,10 @@ func (u *UI) execCaptured(cfg ExecConfig) error {
 	cfg.Cmd.Stderr = &buf
 
 	err := u.RunWithSpinner(cfg.Name, func() error {
-		return cfg.Cmd.Run()
+		err := cfg.Cmd.Run()
+		cfg.afterRun(err)
+
+		return err
 	})
 	if err != nil && buf.Len() > 0 {
 		u.dumpCapturedOutput(buf.String())
@@ -144,6 +161,7 @@ func (u *UI) execVerbose(cfg ExecConfig) error {
 	go streamLines(stderrPipe)
 
 	err := cfg.Cmd.Run()
+	cfg.afterRun(err)
 
 	stdoutW.Close()
 	stderrW.Close()
