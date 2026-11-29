@@ -80,8 +80,15 @@ func k3dNodeDiskUsage(cfg *config.Config) func(ctx context.Context, dirs []strin
 			argv = append(argv, nodePath)
 		}
 
-		ctx, cancel := context.WithTimeout(ctx, nodeDiskUsageTimeout)
-		defer cancel()
+		// Interactive calls get nodeDiskUsageTimeout; a caller that set a
+		// longer deadline (the detached size refresher) keeps it, so a large
+		// node can still be measured once and cached.
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) <= nodeDiskUsageTimeout {
+			var cancel context.CancelFunc
+
+			ctx, cancel = context.WithTimeout(ctx, nodeDiskUsageTimeout)
+			defer cancel()
+		}
 
 		out, err := nodeDUExec(ctx, container, argv...)
 

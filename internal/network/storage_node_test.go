@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
 )
@@ -40,7 +41,7 @@ func TestStorage_NodeFallbackFillsUnreadableDirs(t *testing.T) {
 		},
 	}
 
-	st := p.storage(context.Background(), Deployment{Namespace: "ethereum-hoodi"})
+	st := p.storage(context.Background(), Deployment{Namespace: "ethereum-hoodi"}, nil)
 	if st == nil {
 		t.Fatal("no storage status")
 	}
@@ -68,7 +69,7 @@ func TestStorage_NodeFallbackFailureStaysPartial(t *testing.T) {
 		NodeDiskUsage: func(context.Context, []string) (map[string]uint64, error) { return nil, errors.New("no docker") },
 	}
 
-	if st := p.storage(context.Background(), Deployment{Namespace: "ethereum-hoodi"}); st == nil || !st.Partial {
+	if st := p.storage(context.Background(), Deployment{Namespace: "ethereum-hoodi"}, nil); st == nil || !st.Partial {
 		t.Fatalf("got %+v, want partial", st)
 	}
 }
@@ -132,5 +133,42 @@ func TestK3dNodeDiskUsage_NotForK3s(t *testing.T) {
 
 	if k3dNodeDiskUsage(&config.Config{ConfigDir: cfgDir, DataDir: t.TempDir()}) != nil {
 		t.Error("k3s backend has no k3d node to exec into")
+	}
+}
+
+// Interactive calls are capped at nodeDiskUsageTimeout; the detached
+// refresher's longer deadline is kept so a large node can be measured.
+func TestK3dNodeDiskUsage_DeadlineBounds(t *testing.T) {
+	cfgDir, dataDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, ".stack-id"), []byte("fancy-fox\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := nodeDUExec
+	t.Cleanup(func() { nodeDUExec = orig })
+
+	var left time.Duration
+
+	nodeDUExec = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		dl, _ := ctx.Deadline()
+		left = time.Until(dl)
+
+		return nil, nil
+	}
+
+	du := k3dNodeDiskUsage(&config.Config{ConfigDir: cfgDir, DataDir: dataDir})
+	dir := filepath.Join(dataDir, "ethereum-hoodi", "execution-reth-hoodi")
+
+	_, _ = du(context.Background(), []string{dir})
+	if left <= 0 || left > nodeDiskUsageTimeout {
+		t.Errorf("no deadline: %v left, want <= %v", left, nodeDiskUsageTimeout)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), SizeRefreshBound)
+	defer cancel()
+
+	_, _ = du(ctx, []string{dir})
+	if left <= nodeDiskUsageTimeout {
+		t.Errorf("refresher deadline clamped to %v", left)
 	}
 }
