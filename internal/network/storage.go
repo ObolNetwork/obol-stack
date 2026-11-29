@@ -79,23 +79,54 @@ func (p *NodeProber) storage(ctx context.Context, d Deployment) *StorageStatus {
 
 	st := &StorageStatus{Path: root}
 
+	outer := ctx // the node fallback has its own, longer bound
+
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
+	sizes := map[string]uint64{}
+
+	var unread []string
+
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || !isNodeDataDir(e.Name()) {
 			continue
 		}
 
-		n, partial, err := p.DiskUsage(ctx, filepath.Join(root, e.Name()))
+		dir := filepath.Join(root, e.Name())
+
+		n, partial, err := p.DiskUsage(ctx, dir)
 		if err != nil || partial {
-			st.Partial = true
+			unread = append(unread, dir)
 		}
 
-		switch {
-		case strings.HasPrefix(e.Name(), "execution-"):
+		sizes[dir] = n
+	}
+
+	// The PVC dirs belong to the clients' uids, so the walk above usually
+	// can't read them. Measure those from inside the node instead.
+	if len(unread) > 0 && p.NodeDiskUsage != nil {
+		if measured, err := p.NodeDiskUsage(outer, unread); err == nil {
+			still := unread[:0]
+
+			for _, dir := range unread {
+				if n, ok := measured[dir]; ok {
+					sizes[dir] = n
+				} else {
+					still = append(still, dir)
+				}
+			}
+
+			unread = still
+		}
+	}
+
+	st.Partial = len(unread) > 0
+
+	for dir, n := range sizes {
+		if strings.HasPrefix(filepath.Base(dir), "execution-") {
 			st.ExecutionBytes += n
-		case strings.HasPrefix(e.Name(), "consensus-"):
+		} else {
 			st.ConsensusBytes += n
 		}
 	}
@@ -114,6 +145,11 @@ func (p *NodeProber) storage(ctx context.Context, d Deployment) *StorageStatus {
 	p.storeMu.Unlock()
 
 	return st
+}
+
+// isNodeDataDir reports a node's PVC directory (execution-* or consensus-*).
+func isNodeDataDir(name string) bool {
+	return strings.HasPrefix(name, "execution-") || strings.HasPrefix(name, "consensus-")
 }
 
 // dirUsage sums file sizes under dir. Unreadable entries and a context

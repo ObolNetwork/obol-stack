@@ -166,6 +166,10 @@ type NodeProber struct {
 	// DiskUsage sums the bytes under dir (partial when it could not read
 	// everything in time). Nil disables the Data line.
 	DiskUsage func(ctx context.Context, dir string) (bytes uint64, partial bool, err error)
+	// NodeDiskUsage measures dirs from inside the cluster node (k3d), for
+	// the ones the host walk couldn't read (they belong to the clients'
+	// uids). Returns sizes by host path; nil disables the fallback.
+	NodeDiskUsage func(ctx context.Context, dirs []string) (map[string]uint64, error)
 	// FreeBytes reports free space on the filesystem holding path.
 	FreeBytes func(path string) (uint64, error)
 	// DataDir is the host directory holding PVC data (<ns>/<pvc>).
@@ -194,10 +198,11 @@ func NewKubectlNodeProber(cfg *config.Config) *NodeProber {
 		ERPCConfig: func(context.Context) (map[string]any, error) {
 			return fetchERPCConfig(cfg)
 		},
-		DiskUsage: dirUsage,
-		FreeBytes: freeDiskBytes,
-		DataDir:   cfg.DataDir,
-		HTTP:      &http.Client{Timeout: 3 * time.Second},
+		DiskUsage:     dirUsage,
+		NodeDiskUsage: k3dNodeDiskUsage(cfg),
+		FreeBytes:     freeDiskBytes,
+		DataDir:       cfg.DataDir,
+		HTTP:          &http.Client{Timeout: 3 * time.Second},
 	}
 }
 
