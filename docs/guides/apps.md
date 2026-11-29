@@ -27,7 +27,7 @@ obol app install oci://registry-1.docker.io/bitnamicharts/redis --name cache --i
 2. The built-in alias `obol`, which points to Obol's chart repo `https://obolnetwork.github.io/helm-charts`.
 3. ArtifactHub. ArtifactHub lists Obol's repo as `charon`, so `charon/dv-pod` works as well.
 
-A direct `https://…/chart-x.y.z.tgz` URL or an `oci://` reference works too.
+A direct `https://…/chart-x.y.z.tgz` URL or an `oci://` reference works too, and so does a chart directory or `.tgz` on this machine (`./dir`, `/abs/dir`, `~/dir`; see [below](#install-a-local-or-unreleased-chart)).
 
 **Release name.** Pass `--release <name>` to choose the release name. It is stored in `helmfile.yaml` and `obol-app.yaml`, so `sync` and `delete` keep using it.
 
@@ -53,6 +53,48 @@ obol app install obol/dv-pod@<its-chart-version> --name dv-pod --id hoodi \
 ```
 
 Use the chart version the release runs now (`obol helm list -n dv-pod`), then upgrade separately (see below).
+
+## Install a local or unreleased chart
+
+To test a chart that isn't released yet (for example a dv-pod chart from a `helm-charts` checkout), pass its path:
+
+```bash
+obol app install ~/helm-charts/charts/dv-pod --id hoodi-test --set network=hoodi
+obol app install ./dv-pod-0.24.1.tgz --name dv-pod --id hoodi-test   # a packaged chart (helm package)
+obol app sync dv-pod/hoodi-test
+```
+
+**What counts as a path.** A reference that starts with `.`, `/` or `~` is always a local path, for example `./dir`, `../dir`, `/abs/dir`, `~/dir` or `./chart.tgz`. If the path doesn't exist, install fails; obol never falls back to a repo lookup. A bare `name.tgz` also counts when that file exists. Everything else resolves as before, so `charts/dv-pod` is still read as `repo/chart`. To install that directory, write `./charts/dv-pod`.
+
+The path must be one of:
+
+- a directory containing `Chart.yaml`;
+- a `.tgz` chart archive. obol reads the archive in memory and refuses it if an entry is absolute, escapes the chart's top-level directory, is a link, or if the archive has more than one top-level directory.
+
+The chart name and version come from `Chart.yaml`, never from the directory or file name. The default `--name` is the chart name, and `--version` is accepted only when it equals the `Chart.yaml` version.
+
+**What gets written.**
+
+- `helmfile.yaml` records the absolute path (symlinks resolved) as `chart:`, with no `version:` and no `repositories:`.
+- `obol-app.yaml` records `chartSource: local` and `chartPath`.
+- values.yaml is seeded from the chart's `values-examples/obol-stack.yaml`, exactly as for a released chart, so a local test runs what users will get. `--values` and `--set` override it as usual.
+- Symlinks inside a chart directory are not followed out of it when reading those files.
+
+**Every sync deploys whatever is at the path now.** `obol app list` and `obol app sync` show the version in `Chart.yaml` and where it lives, for example `dv-pod 0.24.0 (local: /home/me/helm-charts/charts/dv-pod)`. `obol app list -o json` reports `source: local`, `path` and `version`.
+
+**Upgrading after you change the chart.**
+
+```bash
+obol app upgrade dv-pod/hoodi-test      # Upgrading dv-pod/hoodi-test: chart dv-pod 0.24.0 → 0.24.1 (local: …)
+```
+
+Without `--version`, upgrade re-reads the chart at its path and reports the deployed chart version (from helm) and the new `Chart.yaml` version. It then syncs with the usual drift check. `--version X` is accepted only when it matches: otherwise upgrade refuses with "the chart at <path> is 0.24.1, not X".
+
+**If the path is gone**, `sync` and `upgrade` fail and name the missing path. The `obol stack up` replay warns and skips the app. To fix it, restore the chart at that path, or point the app at another copy by editing the `chart:` line in its `helmfile.yaml`, then run `obol app sync`. That keeps values.yaml, the release, the namespace and the sync record. Don't use `install --force` for this: it rebuilds values.yaml from the chart example and your flags, so your overrides (an operator address, a config hash) would be lost.
+
+**Going back to a released chart.** Run `obol app install obol/dv-pod@<version> --name dv-pod --id hoodi-test --force`, then `obol app sync`.
+
+The safety rules are the same as for released charts: the drift check, data-safe delete, and no sell hints for validator or signer charts. Sell hints are skipped based on the `Chart.yaml` name, re-read at every sync, so a renamed copy of dv-pod is still treated as dv-pod. `--adopt`, `--release` and `--namespace` work with local charts too.
 
 ## Sync
 
@@ -102,6 +144,8 @@ A deployment from before v0.19 whose values.yaml is a full copy of the old chart
 Doing it by hand comes to the same thing: edit `version: "<new>"` under `releases:` in `helmfile.yaml`, then run `obol app sync <app>/<id>`.
 
 A chart installed from a versioned `.tgz` URL can't be upgraded this way; reinstall it from the new URL with `--force`.
+
+An app installed from a local chart needs no `--version`: see [Install a local or unreleased chart](#install-a-local-or-unreleased-chart).
 
 ## Delete
 

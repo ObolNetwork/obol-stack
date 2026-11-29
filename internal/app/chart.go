@@ -15,6 +15,7 @@ const (
 	FormatURL       ChartFormat = iota // https://.../*.tgz
 	FormatRepoChart                    // repo/chart[@version]
 	FormatOCI                          // oci://...
+	FormatLocal                        // chart directory or .tgz on disk (ChartURL = absolute path)
 )
 
 // ChartReference holds parsed chart information
@@ -28,12 +29,15 @@ type ChartReference struct {
 	Version   string      // Chart version (may be empty)
 }
 
-// ParseChartReference parses a chart reference in any supported format
+// ParseChartReference parses a remote chart reference (repo/chart, URL,
+// OCI). Local paths (isLocalChartRef) are read by newLocalChartReference.
 func ParseChartReference(ref string) (*ChartReference, error) {
 	ref = strings.TrimSpace(ref)
 
 	// Detect format
 	switch {
+	case isLocalChartRef(ref):
+		return nil, fmt.Errorf("%s is a local chart path, not a remote chart reference", ref)
 	case strings.HasPrefix(ref, "oci://"):
 		return parseOCIReference(ref)
 	case strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://"):
@@ -45,7 +49,8 @@ func ParseChartReference(ref string) (*ChartReference, error) {
 			"Supported formats:\n"+
 			"  URL:        https://charts.bitnami.com/bitnami/redis-19.0.0.tgz\n"+
 			"  Repo/Chart: bitnami/redis or bitnami/redis@19.0.0\n"+
-			"  OCI:        oci://registry-1.docker.io/bitnamicharts/redis\n\n"+
+			"  OCI:        oci://registry-1.docker.io/bitnamicharts/redis\n"+
+			"  Local:      ./charts/dv-pod, /abs/path/dv-pod or ./dv-pod-0.24.0.tgz\n\n"+
 			"Find charts at https://artifacthub.io", ref)
 	}
 }
@@ -155,4 +160,31 @@ func (c *ChartReference) GetChartName() string {
 // NeedsResolution returns true if this reference needs ArtifactHub resolution
 func (c *ChartReference) NeedsResolution() bool {
 	return c.Format == FormatRepoChart
+}
+
+// newLocalChartReference reads a chart directory or .tgz named by a local
+// reference (see isLocalChartRef). version, when set, must equal the
+// Chart.yaml version: a local chart is whatever is at the path.
+func newLocalChartReference(ref, version string) (*ChartReference, *localChart, error) {
+	abs, err := expandLocalChartPath(ref)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	lc, err := loadLocalChart(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if version != "" && version != lc.Version {
+		return nil, nil, fmt.Errorf("the chart at %s is %s, not %s", lc.Path, lc.Version, version)
+	}
+
+	return &ChartReference{
+		Original:  lc.Path,
+		Format:    FormatLocal,
+		ChartName: lc.Name,
+		ChartURL:  lc.Path,
+		Version:   lc.Version,
+	}, lc, nil
 }

@@ -13,8 +13,11 @@ import (
 
 // UpgradeOptions controls Upgrade.
 type UpgradeOptions struct {
-	Version string // target chart version (required)
-	Force   bool   // passed to sync: overwrite changes made outside obol app
+	// Version is the target chart version: required for repo charts; for a
+	// local chart optional, and when set it must equal the Chart.yaml
+	// version at the chart's path.
+	Version string
+	Force   bool // passed to sync: overwrite changes made outside obol app
 }
 
 // Upgrade moves an app to another chart version: it sets version: in
@@ -22,11 +25,11 @@ type UpgradeOptions struct {
 // is a pre-v0.19 full copy of the old defaults, and syncs with the normal
 // drift check. If the sync is refused for drift, helmfile.yaml is
 // restored.
+//
+// An app installed from a local chart has no version to set: Upgrade
+// re-reads the chart at its path, reports the deployed → new Chart.yaml
+// version and syncs.
 func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOptions) error {
-	if opts.Version == "" {
-		return errors.New("--version is required")
-	}
-
 	if !clusterConfigured(cfg) {
 		return errNoCluster
 	}
@@ -47,6 +50,15 @@ func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOption
 	meta, err := loadAppMeta(dir, appName, id)
 	if err != nil {
 		return err
+	}
+
+	if meta.Local() {
+		return upgradeLocal(cfg, u, identifier, meta, opts)
+	}
+
+	if opts.Version == "" {
+		return fmt.Errorf("--version is required: %s uses chart %s from a repository (only apps installed from a local chart upgrade to whatever is at their path)",
+			identifier, firstNonEmpty(meta.ChartRef, meta.ChartName))
 	}
 
 	updated, previous, err := setHelmfileVersion(original, opts.Version)
@@ -86,6 +98,47 @@ func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOption
 
 	u.Printf("values.yaml was not changed. New chart settings: %s", "obol helm show values <chart> --version "+opts.Version+
 		" (and values-examples/obol-stack.yaml in the chart, if it ships one)")
+
+	return nil
+}
+
+// upgradeLocal re-reads a local app's chart and syncs it. The old version
+// is what helm reports as deployed; helmfile.yaml is not edited (it names
+// the path, without a version), so a drift refusal leaves nothing to
+// restore.
+func upgradeLocal(cfg *config.Config, u *ui.UI, identifier string, meta *AppMeta, opts UpgradeOptions) error {
+	lc, err := loadLocalChart(meta.ChartPath)
+	if err != nil {
+		return missingLocalChartError(identifier, meta.ChartPath, err)
+	}
+
+	if opts.Version != "" && opts.Version != lc.Version {
+		return fmt.Errorf("the chart at %s is %s, not %s", lc.Path, lc.Version, opts.Version)
+	}
+
+	deployed := ""
+
+	if live, err := liveRelease(cfg, meta.Namespace, meta.Release); err != nil {
+		u.Warnf("Could not read helm release %s: %v", meta.Release, err)
+	} else if live != nil {
+		deployed = live.ChartVersion
+	}
+
+	switch deployed {
+	case "":
+		u.Infof("Deploying %s: chart %s (not deployed yet)", identifier, localChartLabel(lc))
+	case lc.Version:
+		u.Infof("%s already runs chart %s %s; syncing the chart at %s (its templates may still have changed)", identifier, lc.Name, lc.Version, lc.Path)
+	default:
+		u.Infof("Upgrading %s: chart %s %s → %s (local: %s)", identifier, lc.Name, deployed, lc.Version, lc.Path)
+	}
+
+	if err := SyncWithOptions(cfg, u, identifier, SyncOptions{Force: opts.Force}); err != nil {
+		return err
+	}
+
+	u.Printf("values.yaml was not changed. New chart settings: %s (and %s in the chart, if it ships one)",
+		"obol helm show values "+lc.Path, stackExampleValuesPath)
 
 	return nil
 }
