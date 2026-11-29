@@ -2,9 +2,11 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -715,12 +717,59 @@ func TestFormatBytes(t *testing.T) {
 	}
 }
 
+// stubOllamaProbe makes ollamaEndpoint's Linux bridge fallback deterministic:
+// listening is the set of addresses that accept a TCP connection.
+func stubOllamaProbe(t *testing.T, goos, bridgeIP string, listening ...string) {
+	t.Helper()
+
+	origGOOS, origBridge, origDial := ollamaGOOS, ollamaBridgeIP, ollamaDial
+	t.Cleanup(func() { ollamaGOOS, ollamaBridgeIP, ollamaDial = origGOOS, origBridge, origDial })
+
+	ollamaGOOS = goos
+	ollamaBridgeIP = func() (string, error) {
+		if bridgeIP == "" {
+			return "", errors.New("no docker0")
+		}
+
+		return bridgeIP, nil
+	}
+	ollamaDial = func(addr string) bool { return slices.Contains(listening, addr) }
+}
+
 func TestOllamaEndpoint(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		t.Setenv("OLLAMA_HOST", "")
+		stubOllamaProbe(t, "linux", "172.17.0.1")
 
 		got := ollamaEndpoint()
 		if got != "http://localhost:11434" {
+			t.Errorf("got %q, want http://localhost:11434", got)
+		}
+	})
+
+	t.Run("linux: localhost wins when it answers", func(t *testing.T) {
+		t.Setenv("OLLAMA_HOST", "")
+		stubOllamaProbe(t, "linux", "172.17.0.1", "localhost:11434", "172.17.0.1:11434")
+
+		if got := ollamaEndpoint(); got != "http://localhost:11434" {
+			t.Errorf("got %q, want http://localhost:11434", got)
+		}
+	})
+
+	t.Run("linux: docker0 bind found without OLLAMA_HOST", func(t *testing.T) {
+		t.Setenv("OLLAMA_HOST", "")
+		stubOllamaProbe(t, "linux", "172.31.0.1", "172.31.0.1:11434")
+
+		if got := ollamaEndpoint(); got != "http://172.31.0.1:11434" {
+			t.Errorf("got %q, want http://172.31.0.1:11434", got)
+		}
+	})
+
+	t.Run("darwin never probes the bridge", func(t *testing.T) {
+		t.Setenv("OLLAMA_HOST", "")
+		stubOllamaProbe(t, "darwin", "172.17.0.1", "172.17.0.1:11434")
+
+		if got := ollamaEndpoint(); got != "http://localhost:11434" {
 			t.Errorf("got %q, want http://localhost:11434", got)
 		}
 	})

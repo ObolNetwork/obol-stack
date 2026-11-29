@@ -342,30 +342,55 @@ func TestRun_GatesClusterChecksAndRepairs(t *testing.T) {
 	}
 }
 
-func TestOllamaListensOnAllInterfaces(t *testing.T) {
-	orig := ollamaGOOS
-	t.Cleanup(func() { ollamaGOOS = orig })
+func TestOllamaBind(t *testing.T) {
+	origGOOS, origDocker0, origHas := ollamaGOOS, ollamaDocker0IP, ollamaHostHasIP
+	t.Cleanup(func() { ollamaGOOS, ollamaDocker0IP, ollamaHostHasIP = origGOOS, origDocker0, origHas })
+
+	ollamaDocker0IP = func() (string, error) { return "", errors.New("no docker0") }
+	ollamaHostHasIP = func(ip string) bool { return ip != "10.99.0.1" }
+
+	const inspect = "docker network inspect bridge"
 
 	cases := []struct {
 		name    string
 		goos    string
-		ss      string
-		exposed bool
+		cmds    map[string]string
+		k3s     bool
+		decided bool
+		status  Status
+		want    string
 	}{
-		{"linux all interfaces", "linux", "LISTEN 0 4096 0.0.0.0:11434 0.0.0.0:*\n", true},
-		{"linux ipv6 any", "linux", "LISTEN 0 4096 *:11434 *:*\n", true},
-		{"linux loopback", "linux", "LISTEN 0 4096 127.0.0.1:11434 0.0.0.0:*\n", false},
-		{"linux bridge only", "linux", "LISTEN 0 4096 172.17.0.1:11434 0.0.0.0:*\n", false},
-		{"linux ss missing", "linux", "ERR", false},
-		{"darwin skipped", "darwin", "LISTEN 0 4096 0.0.0.0:11434 0.0.0.0:*\n", false},
+		{"linux all interfaces", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 0.0.0.0:11434 0.0.0.0:*\n"}, false, true, StatusWarn, "all interfaces"},
+		{"linux ipv6 any", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 *:11434 *:*\n"}, false, true, StatusWarn, "all interfaces"},
+		{"linux ipv6 any bracketed", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 [::]:11434 [::]:*\n"}, false, true, StatusWarn, "all interfaces"},
+		{"linux docker0 bind (default bridge)", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 172.17.0.1:11434 0.0.0.0:*\n", inspect: "172.17.0.1 \n"}, false, true, StatusOK, "Docker bridge only (172.17.0.1:11434)"},
+		{"linux docker0 bind (custom bip)", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 10.200.0.1:11434 0.0.0.0:*\n", inspect: "fd00::1 10.200.0.1 \n"}, false, true, StatusOK, "10.200.0.1:11434"},
+		{"linux docker0 bind, docker CLI unavailable", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 172.17.0.1:11434 0.0.0.0:*\n"}, false, true, StatusOK, "172.17.0.1"},
+		{"linux loopback only", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 127.0.0.1:11434 0.0.0.0:*\n", inspect: "172.17.0.1"}, false, true, StatusWarn, "can't reach it"},
+		{"linux loopback, bridge not on this host (rootless Docker)", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 127.0.0.1:11434 0.0.0.0:*\n", inspect: "10.99.0.1"}, false, false, "", ""},
+		{"linux loopback on k3s backend", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 127.0.0.1:11434 0.0.0.0:*\n"}, true, false, "", ""},
+		{"linux other address", "linux", map[string]string{"ss -Hltn": "LISTEN 0 4096 192.168.1.5:11434 0.0.0.0:*\n", inspect: "172.17.0.1"}, false, false, "", ""},
+		{"linux ss missing", "linux", map[string]string{"ss -Hltn": "ERR"}, false, false, "", ""},
+		{"darwin skipped", "darwin", map[string]string{"ss -Hltn": "LISTEN 0 4096 0.0.0.0:11434 0.0.0.0:*\n"}, false, false, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ollamaGOOS = tc.goos
-			e := fakeEnv(t, map[string]string{"ss -Hltn": tc.ss})
-			r, exposed := ollamaListensOnAllInterfaces(context.Background(), e)
-			if exposed != tc.exposed {
-				t.Fatalf("exposed = %v, want %v (result %+v)", exposed, tc.exposed, r)
+			e := fakeEnv(t, tc.cmds)
+			if tc.k3s {
+				if err := os.WriteFile(filepath.Join(e.Cfg.ConfigDir, ".stack-backend"), []byte("k3s\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, decided := ollamaBind(context.Background(), e, "2 model(s) pulled")
+			if decided != tc.decided {
+				t.Fatalf("decided = %v, want %v (result %+v)", decided, tc.decided, r)
+			}
+			if !decided {
+				return
+			}
+			if r.Status != tc.status || !strings.Contains(r.Message, tc.want) {
+				t.Errorf("got %s %q, want %s containing %q", r.Status, r.Message, tc.status, tc.want)
 			}
 		})
 	}

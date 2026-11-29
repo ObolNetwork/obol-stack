@@ -219,8 +219,9 @@ func TestObolupSudoNeverHangs(t *testing.T) {
 	}
 }
 
-// TestObolupOllamaNeedsConsent: Ollama's installer only runs after
-// ollama_consent, which --yes alone does not satisfy.
+// TestObolupOllamaNeedsConsent: Ollama is only downloaded after
+// ollama_consent, which --yes alone does not satisfy, and changes to an
+// existing Ollama service go through ollama_may_change.
 func TestObolupOllamaNeedsConsent(t *testing.T) {
 	found := map[string]shellFunc{}
 	for _, f := range shellFuncs(readObolup(t)) {
@@ -239,19 +240,39 @@ func TestObolupOllamaNeedsConsent(t *testing.T) {
 		}
 	}
 
+	downloads := []string{"ollama_install_linux_payload", `ollama_fetch_verified "Ollama-darwin.zip"`}
 	for name, f := range found {
-		if name == "run_ollama_installer" {
+		lines := strings.Join(codeLines(f.body), "\n")
+		for _, d := range downloads {
+			if strings.Contains(lines, d) && !strings.Contains(lines, "ollama_consent") {
+				t.Errorf("%s downloads Ollama (%s) without ollama_consent", name, d)
+			}
+		}
+	}
+
+	svc, ok := found["ollama_configure_service"]
+	if !ok {
+		t.Fatal("obolup.sh: ollama_configure_service not found")
+	}
+
+	// Every write to the unit / drop-in, and the user creation, sits behind
+	// an ollama_may_change in the lines just before it.
+	lines := codeLines(svc.body)
+	for i, l := range lines {
+		if !strings.Contains(l, "ollama_write_root_file \"") && !strings.Contains(l, "useradd") &&
+			!strings.Contains(l, `ollama_root rm -f "$dropin"`) && !strings.Contains(l, `ollama_root cp -p "$unit"`) {
 			continue
 		}
 
-		lines := strings.Join(codeLines(f.body), "\n")
-		if strings.Contains(lines, "ollama.com/install.sh | sh") ||
-			strings.Contains(lines, "$OLLAMA_INSTALL_URL | sh") {
-			t.Errorf("%s runs the Ollama installer directly; use run_ollama_installer after ollama_consent", name)
+		guarded := false
+		for j := max(0, i-4); j < i; j++ {
+			if strings.Contains(lines[j], "ollama_may_change") {
+				guarded = true
+			}
 		}
 
-		if strings.Contains(lines, "run_ollama_installer") && !strings.Contains(lines, "ollama_consent") {
-			t.Errorf("%s calls run_ollama_installer without ollama_consent", name)
+		if !guarded {
+			t.Errorf("ollama_configure_service: %q is not preceded by ollama_may_change", strings.TrimSpace(l))
 		}
 	}
 }

@@ -169,9 +169,9 @@ func setupOllama(cfg *config.Config, u *ui.UI, models []string) error {
 		if err != nil {
 			u.Errorf("Ollama not reachable")
 			u.Print("")
-			u.Print("  Hint: Is Ollama running? Try: ollama serve")
+			u.Print("  Hint: Is Ollama running? Linux: systemctl status ollama; macOS: open -a Ollama")
 			u.Print("  Hint: Using a custom host? Set OLLAMA_HOST=http://your-host:port")
-			u.Print("  Hint: Install from https://ollama.ai")
+			u.Print("  Hint: Install it with: OBOL_INSTALL_OLLAMA=true obolup.sh")
 
 			return fmt.Errorf("ollama is not running: %w", err)
 		}
