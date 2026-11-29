@@ -32,8 +32,14 @@ func (p fakePod) json() string {
 		initialized = "False"
 	}
 
-	return fmt.Sprintf(`{"metadata":{"name":%q,%s"labels":{"controller-revision-hash":%q},"ownerReferences":[{"kind":"StatefulSet","name":%q}]},"status":{"phase":%q,"conditions":[{"type":"Initialized","status":%q},{"type":"Ready","status":%q}]}}`,
-		p.name, del, p.revision, p.owner, p.phase, initialized, ready)
+	// An initializing pod has finished 2 of its 6 init containers.
+	inits := ""
+	if p.initializing {
+		inits = `"initContainerStatuses":[{"state":{"terminated":{"exitCode":0}}},{"state":{"terminated":{"exitCode":0}}},{"state":{"running":{}}},{"state":{"waiting":{}}},{"state":{"waiting":{}}},{"state":{"waiting":{}}}],`
+	}
+
+	return fmt.Sprintf(`{"metadata":{"name":%q,%s"labels":{"controller-revision-hash":%q},"ownerReferences":[{"kind":"StatefulSet","name":%q}]},"status":{"phase":%q,%s"conditions":[{"type":"Initialized","status":%q},{"type":"Ready","status":%q}]}}`,
+		p.name, del, p.revision, p.owner, p.phase, inits, initialized, ready)
 }
 
 // fakeRollout serves `kubectl get statefulset|pods -o json` and records
@@ -203,5 +209,9 @@ func TestUnstick_InitOnly(t *testing.T) {
 
 	if !slices.Equal(*deleted, []string{"ethereum-beacon-0"}) {
 		t.Fatalf("deleted %v, want only the pod still in Init\n%s", *deleted, out.String())
+	}
+
+	if !strings.Contains(out.String(), "ethereum-hoodi/ethereum-beacon-0 is still initializing (Init:2/6) on the old spec") {
+		t.Errorf("notice doesn't say the pod is initializing:\n%s", out.String())
 	}
 }
