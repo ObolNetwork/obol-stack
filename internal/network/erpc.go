@@ -123,9 +123,15 @@ func patchERPCUpstream(cfg *config.Config, upstreamID, endpoint string, chainID 
 	}
 
 	if add {
-		// Add the new upstream at the front of the array. eRPC tries
-		// upstreams in order, so position 0 = highest priority. This gives
-		// local-first routing with automatic fallback to remote RPCs.
+		// Add the new upstream at the front of the array. Position is NOT
+		// priority on eRPC 0.3.x: because the template's mainnet/base
+		// policies use the legacy evalFunction key, eRPC's legacy
+		// translator gives every network without an explicit evalFunc
+		// sortByScore(PREFER_FASTEST) + stickyPrimary(hysteresis 0.10,
+		// 30s) (common/legacy/translate.go, eval_synthesis.go at 0.3.0).
+		// The local node wins only while it scores best, and after a
+		// restart a remote primary can stay sticky. Fallback to remote
+		// works either way.
 		//
 		// Write methods are blocked on local nodes so transactions are
 		// always routed through the designated write upstream (e.g.
@@ -149,9 +155,8 @@ func patchERPCUpstream(cfg *config.Config, upstreamID, endpoint string, chainID 
 	// If no network entry exists for this chainID yet, add one so eRPC
 	// knows how to route requests for this chain. We do NOT touch existing
 	// selectionPolicy entries — they may contain method-specific routing
-	// (e.g. write-only upstreams like blink). eRPC tries upstreams in
-	// array order, so inserting the local node at position 0 is sufficient
-	// for local-first routing with automatic remote fallback.
+	// (e.g. write-only upstreams like blink). Ordering is score-based (see
+	// above), not array order.
 	if add {
 		networks, _ := project["networks"].([]any)
 		found := false
