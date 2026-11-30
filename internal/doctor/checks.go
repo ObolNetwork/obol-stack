@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ObolNetwork/obol-stack/internal/agentruntime"
+	"github.com/ObolNetwork/obol-stack/internal/defaults"
 	"github.com/ObolNetwork/obol-stack/internal/model"
 	"github.com/ObolNetwork/obol-stack/internal/stackversion"
 	"github.com/ObolNetwork/obol-stack/internal/tools"
@@ -576,21 +577,47 @@ func checkOllama(ctx context.Context, e *Env) Result {
 		return info("not running (only needed for local models)")
 	}
 
-	if r, exposed := ollamaListensOnAllInterfaces(ctx, e); exposed {
+	pulled := fmt.Sprintf("%d model(s) pulled", len(ms))
+	if r, decided := ollamaBind(ctx, e, pulled); decided {
 		return r
 	}
 
-	return info(fmt.Sprintf("running, %d model(s) pulled", len(ms)))
+	return info("running, " + pulled)
 }
 
-// ollamaGOOS is swappable for tests.
-var ollamaGOOS = runtime.GOOS
+// Swappable for tests.
+var (
+	ollamaGOOS      = runtime.GOOS
+	ollamaDocker0IP = func() (string, error) { return defaults.BridgeInterfaceIP("docker0") }
+	ollamaHostHasIP = hostHasIP
+)
 
-// ollamaListensOnAllInterfaces flags a Linux Ollama bound to every interface
-// (OLLAMA_HOST=0.0.0.0, needed so the k3d cluster can reach it over the
-// Docker bridge). Ollama has no authentication, so that also serves anyone
-// on the local network unless a firewall limits the port.
-func ollamaListensOnAllInterfaces(ctx context.Context, e *Env) (Result, bool) {
+// hostHasIP reports whether ip is assigned to one of this host's interfaces.
+func hostHasIP(ip string) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.String() == ip {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ollamaBind judges where a Linux Ollama listens (macOS: Docker Desktop
+// reaches the app's loopback default through host.docker.internal, so any
+// bind works). obolup.sh binds Ollama to the Docker bridge (docker0) gateway
+// address: k3d pods reach the host there (the llm/ollama Endpoints resolve
+// host-gateway, which is the same address), and LAN hosts only with a
+// deliberate static route (a bind is no firewall). A bind to
+// every interface (OLLAMA_HOST=0.0.0.0, what older obolup.sh versions set)
+// also serves anyone on the local network, and Ollama has no authentication.
+// A loopback-only bind is unreachable from the k3d cluster.
+func ollamaBind(ctx context.Context, e *Env, pulled string) (Result, bool) {
 	if ollamaGOOS != "linux" {
 		return Result{}, false
 	}
@@ -600,20 +627,73 @@ func ollamaListensOnAllInterfaces(ctx context.Context, e *Env) (Result, bool) {
 		return Result{}, false
 	}
 
+	var addrs []string
+
 	for line := range strings.SplitSeq(string(out), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 4 {
 			continue
 		}
 
-		switch fields[3] {
-		case "0.0.0.0:11434", "*:11434", "[::]:11434":
+		host, _, err := net.SplitHostPort(fields[3])
+		if err != nil {
+			continue
+		}
+
+		switch host {
+		case "0.0.0.0", "*", "::":
 			return warn("listening on all interfaces, so anyone on your network can use it (Ollama has no authentication)",
-				"limit port 11434 to Docker networks, e.g.: sudo ufw allow from 172.16.0.0/12 to any port 11434 proto tcp && sudo ufw deny 11434/tcp"), true
+				"re-run obolup.sh with OBOL_INSTALL_OLLAMA=true to bind it to the Docker bridge only, "+
+					"or limit port 11434: sudo ufw allow from 172.16.0.0/12 to any port 11434 proto tcp && sudo ufw deny 11434/tcp"), true
+		}
+
+		addrs = append(addrs, host)
+	}
+
+	if len(addrs) == 0 || e.Cfg == nil || defaults.DetectedBackendName(e.Cfg) == "k3s" {
+		return Result{}, false
+	}
+
+	bridge := ollamaBridgeIP(ctx, e)
+	loopbackOnly := true
+
+	for _, a := range addrs {
+		if a == bridge {
+			return ok(fmt.Sprintf("running on the Docker bridge only (%s:11434), %s", bridge, pulled)), true
+		}
+
+		if ip := net.ParseIP(a); ip == nil || !ip.IsLoopback() {
+			loopbackOnly = false
 		}
 	}
 
+	// With rootless or remote Docker the bridge is not on this host and
+	// obolup.sh deliberately keeps Ollama's loopback default.
+	if loopbackOnly && ollamaHostHasIP(bridge) {
+		return warn("listening on "+addrs[0]+" only, so the k3d cluster can't reach it",
+			"bind it to the Docker bridge: re-run obolup.sh with OBOL_INSTALL_OLLAMA=true, or set OLLAMA_HOST="+bridge+":11434 for the ollama service"), true
+	}
+
 	return Result{}, false
+}
+
+// ollamaBridgeIP returns the Docker default bridge gateway, found the same
+// way obolup.sh does: `docker network inspect bridge`, then the docker0
+// interface, then Docker's default 172.17.0.1.
+func ollamaBridgeIP(ctx context.Context, e *Env) string {
+	if out, err := e.Run(ctx, "docker", "network", "inspect", "bridge", "--format", "{{range .IPAM.Config}}{{.Gateway}} {{end}}"); err == nil {
+		for f := range strings.FieldsSeq(string(out)) {
+			if ip := net.ParseIP(f); ip != nil && ip.To4() != nil {
+				return ip.String()
+			}
+		}
+	}
+
+	if ip, err := ollamaDocker0IP(); err == nil && ip != "" {
+		return ip
+	}
+
+	return "172.17.0.1"
 }
 
 func checkCABundle(ctx context.Context, e *Env) Result {

@@ -34,7 +34,7 @@ Built on [Kubernetes](https://kubernetes.io) with [Helm](https://helm.sh/) for p
 - **Linux**: [Docker Engine installation guide](https://docs.docker.com/engine/install/)
 - **macOS/Windows**: [Docker Desktop](https://docs.docker.com/desktop/)
 
-For local models, install [Ollama](https://ollama.com) and pull at least one chat-capable model (e.g. `ollama pull qwen3.5:4b`). The installer may offer to install Ollama; **if you decline and do not configure a cloud model**, `obol stack up` **skips the default Hermes agent** until you run `obol model setup` and then `obol agent init`. Prefer a cloud provider anytime with `obol model setup` (see [Models](#models)).
+For local models, install [Ollama](https://ollama.com) and pull at least one chat-capable model (e.g. `ollama pull qwen3.5:4b`). The installer may offer to install Ollama (pinned and sha256-verified; on Linux a sandboxed systemd service listening on the Docker bridge only, so the `ollama` CLI needs the `OLLAMA_HOST` line the installer prints; it never installs GPU drivers); **if you decline and do not configure a cloud model**, `obol stack up` **skips the default Hermes agent** until you run `obol model setup` and then `obol agent init`. Prefer a cloud provider anytime with `obol model setup` (see [Models](#models)).
 
 ### Install
 

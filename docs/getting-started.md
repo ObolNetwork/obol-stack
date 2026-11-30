@@ -12,7 +12,8 @@ This guide walks you through installing the Obol Stack, starting a local Kuberne
   - Linux: [Docker Engine](https://docs.docker.com/engine/install/)
   - macOS / Windows: [Docker Desktop](https://docs.docker.com/desktop/)
 - **LLM access** -- Either:
-  - **Ollama** (local) — install from [ollama.com](https://ollama.com), start `ollama serve`, pull a chat model (e.g. `ollama pull qwen3.5:4b`), **or**
+  - **Ollama** (local) — let the installer install it (say yes at the prompt, or `OBOL_INSTALL_OLLAMA=true obolup.sh`), then pull a chat model (e.g. `ollama pull qwen3.5:4b`), **or**
+    On Linux the installer runs Ollama as a sandboxed systemd service that listens on the Docker bridge only (e.g. `172.17.0.1:11434`), which the cluster reaches and other machines only reach with a deliberate route to it (a firewall rule on port 11434 still helps); the `ollama` CLI then needs `export OLLAMA_HOST=172.17.0.1:11434` (the installer prints the exact line and offers to add it to your shell profile). On macOS it installs the signed Ollama.app with its defaults.
   - **Cloud / custom** — after `stack up`, run `obol model setup` (OpenRouter, Anthropic, OpenAI, Venice, custom vLLM, …).
 - **Foundry** (optional) -- For on-chain payment testing. Install from [getfoundry.sh](https://getfoundry.sh).
 - **Go 1.27+** (development mode only) -- For building from source.

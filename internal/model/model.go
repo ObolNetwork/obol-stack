@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
+	"github.com/ObolNetwork/obol-stack/internal/defaults"
 	"github.com/ObolNetwork/obol-stack/internal/kubectl"
 	"github.com/ObolNetwork/obol-stack/internal/ui"
 	"gopkg.in/yaml.v3"
@@ -1667,7 +1669,6 @@ func decodeBase64(s string) (string, error) {
 	return string(decoded[:n]), nil
 }
 
-
 // localhostToClusterEndpoint translates localhost URLs to k3d-internal URLs
 // so that services running on the host are reachable from inside the k3d cluster.
 func localhostToClusterEndpoint(endpoint string) string {
@@ -1683,7 +1684,11 @@ func localhostToClusterEndpoint(endpoint string) string {
 // --- Ollama helpers (unchanged) ---
 
 // ollamaEndpoint returns the base URL where host Ollama should be reachable.
-// It respects the OLLAMA_HOST environment variable, falling back to http://localhost:11434.
+// OLLAMA_HOST wins when set. Otherwise it is http://localhost:11434, except on
+// Linux when nothing listens there but Ollama answers on the Docker bridge
+// (docker0) address: obolup.sh binds Ollama there so k3d pods reach it
+// without exposing it on every interface, and `obol` must find it even when
+// the user's shell has no OLLAMA_HOST.
 func ollamaEndpoint() string {
 	if host := os.Getenv("OLLAMA_HOST"); host != "" {
 		if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
@@ -1693,8 +1698,40 @@ func ollamaEndpoint() string {
 		return strings.TrimRight(host, "/")
 	}
 
-	return "http://localhost:11434"
+	const local = "http://localhost:11434"
+
+	if ollamaGOOS != "linux" || ollamaDial("localhost:11434") {
+		return local
+	}
+
+	ip, err := ollamaBridgeIP()
+	if err != nil || ip == "" {
+		return local
+	}
+
+	addr := net.JoinHostPort(ip, "11434")
+	if ollamaDial(addr) {
+		return "http://" + addr
+	}
+
+	return local
 }
+
+// Swappable for tests.
+var (
+	ollamaGOOS     = runtime.GOOS
+	ollamaBridgeIP = func() (string, error) { return defaults.BridgeInterfaceIP("docker0") }
+	ollamaDial     = func(addr string) bool {
+		c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+		if err != nil {
+			return false
+		}
+
+		_ = c.Close()
+
+		return true
+	}
+)
 
 // OllamaModel describes a model pulled in the local Ollama instance.
 type OllamaModel struct {

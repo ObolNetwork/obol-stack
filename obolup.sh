@@ -72,8 +72,18 @@ readonly HELMFILE_VERSION="1.8.4"
 readonly K9S_VERSION="0.51.0"
 # renovate: datasource=github-releases depName=databus23/helm-diff
 readonly HELM_DIFF_VERSION="3.15.15"
+# Ollama is the exception: obolup.sh installs it itself (install_ollama),
+# from the GitHub release, verified against these sha256 values. Renovate
+# bumps OLLAMA_VERSION only; TestObolupOllamaPins fails until
+# OLLAMA_SHA256_VERSION and every sha256 below are updated from the release's
+# sha256sum.txt (https://github.com/ollama/ollama/releases/download/v<V>/sha256sum.txt).
 # renovate: datasource=github-releases depName=ollama/ollama
 readonly OLLAMA_VERSION="0.40.17"
+readonly OLLAMA_SHA256_VERSION="0.40.17"
+readonly OLLAMA_SHA256_LINUX_AMD64="1df9d6228bac5a22e420b242708c0d10e5b886db97bab99d446a41760f4e79af"
+readonly OLLAMA_SHA256_LINUX_ARM64="0ec632480057cef6300459d1fa7dbbb3fc188b9a7d56cd0b0a72d05927d90ecc"
+readonly OLLAMA_SHA256_LINUX_AMD64_ROCM="830e7068a16a3946edb1ee23f3ba455c9f966f9155be9934ca87f62004e20fe7"
+readonly OLLAMA_SHA256_DARWIN="86756dc45f30e1447fc9626f828ab6098c26d8c5cc3620bab689f4cbb5411469"
 
 # Repository URL for building from source
 readonly OBOL_REPO_URL="git@github.com:ObolNetwork/obol-stack.git"
@@ -887,262 +897,1041 @@ install_tools() {
 	return 1
 }
 
-readonly OLLAMA_INSTALL_URL="https://ollama.com/install.sh"
+# --- Ollama -----------------------------------------------------------------
+#
+# Ollama (https://github.com/ollama/ollama, MIT licence) is the optional host
+# runtime for local models. Thanks to the Ollama authors: this follows their
+# release layout and their Linux installer's conventions (an `ollama` system
+# user with its home in /usr/share/ollama, a systemd service running
+# `ollama serve`). It is written from scratch; no code is copied from Ollama's
+# install.sh. Unlike that script, obolup.sh:
+#   - downloads the pinned release asset from GitHub and verifies its sha256
+#     (OLLAMA_SHA256_*) before extracting anything;
+#   - swaps the new install into place only once it is complete, so a failed
+#     download or extraction leaves the previous Ollama working;
+#   - never installs GPU drivers, adds package repositories or touches kernel
+#     modules: it only reports what it finds;
+#   - writes a sandboxed systemd unit, only when there is none or it is ours,
+#     and restarts Ollama only when the binary or the unit changed;
+#   - binds Ollama to the Docker bridge (docker0) address, which k3d pods
+#     reach, instead of every interface. Not a firewall: a host on the same
+#     network segment that routes 172.17.0.1 via this machine can still
+#     connect unless the INPUT policy drops it (obol doctor prints a rule);
+#   - leaves the invoking user's groups and PATH alone.
 
-# Describe what Ollama's official installer does before asking to run it.
-describe_ollama_installer() {
-	echo "  This runs Ollama's official installer ($OLLAMA_INSTALL_URL), which:"
-	case "$(uname -s)" in
-	Darwin*)
-		echo "    • installs the Ollama app and the ollama CLI"
-		echo "    • starts the Ollama server"
-		;;
-	Linux*)
-		echo "    • installs ollama under /usr/local (needs sudo)"
-		echo "    • creates an 'ollama' system user and a systemd service, and starts it"
-		echo "    • may install GPU driver packages through your package manager if it"
-		echo "      detects a GPU without drivers"
-		echo "  On systemd hosts obolup.sh then offers to make Ollama listen on 0.0.0.0"
-		echo "  so the cluster can reach it."
+# Install prefix (bin/ollama and lib/ollama, the release tarball's layout),
+# the systemd unit and the marker that makes the unit ours. The OBOL_OLLAMA_*
+# overrides exist for tests.
+OLLAMA_PREFIX="${OBOL_OLLAMA_PREFIX:-/usr/local}"
+OLLAMA_UNIT_FILE="${OBOL_OLLAMA_UNIT_FILE:-/etc/systemd/system/ollama.service}"
+readonly OLLAMA_UNIT_MARKER="# Managed by obolup.sh (obol-stack)."
+readonly OLLAMA_STAMP=".obolup-install"
+readonly OLLAMA_GPU_GUIDE="https://docs.ollama.com/gpu"
+
+# Set by install_ollama_linux / ollama_choose_bind.
+OLLAMA_CONSENTED=false
+OLLAMA_WANT_ROCM=false
+OLLAMA_NVIDIA_OK=false
+OLLAMA_BIND=""
+
+# ollama_root runs one step of the Linux Ollama install as root.
+# install_ollama_linux checks sudo_available before the first step; checking
+# again here keeps a later step from hanging when the sudo credentials expired
+# during the download. OBOLUP_OLLAMA_ROOT=direct runs the step as the current
+# user (tests, against a temporary OBOL_OLLAMA_PREFIX).
+ollama_root() {
+	if [[ "${OBOLUP_OLLAMA_ROOT:-}" == "direct" ]]; then
+		"$@"
+		return
+	fi
+	if ! sudo_available; then
+		log_error "sudo needs a password and there is no terminal to enter it"
+		return 1
+	fi
+	sudo_cmd "$@"
+}
+
+# ollama_asset_sha256 <asset> prints the pinned sha256 of a release asset.
+# Fails when the sha256 pins belong to another version (a version-only bump).
+ollama_asset_sha256() {
+	[[ "$OLLAMA_SHA256_VERSION" == "$OLLAMA_VERSION" ]] || return 1
+	case "$1" in
+	ollama-linux-amd64.tar.zst) echo "$OLLAMA_SHA256_LINUX_AMD64" ;;
+	ollama-linux-arm64.tar.zst) echo "$OLLAMA_SHA256_LINUX_ARM64" ;;
+	ollama-linux-amd64-rocm.tar.zst) echo "$OLLAMA_SHA256_LINUX_AMD64_ROCM" ;;
+	Ollama-darwin.zip) echo "$OLLAMA_SHA256_DARWIN" ;;
+	*) return 1 ;;
+	esac
+}
+
+# ollama_cache_dir prints where downloads are kept until the install is done:
+# a directory on the user's disk, not a tmpfs /tmp (the Linux bundle is
+# ~1.5 GB, plus ~1 GB of ROCm libraries).
+ollama_cache_dir() {
+	if [[ "$(uname -s)" == "Darwin" ]]; then
+		echo "$HOME/Library/Caches/obol/ollama"
+	else
+		echo "${XDG_CACHE_HOME:-$HOME/.cache}/obol/ollama"
+	fi
+}
+
+# ollama_fetch_verified <asset> <dir>
+# Downloads a release asset of the pinned Ollama version into <dir> and checks
+# it against the pinned sha256. A verified copy from an earlier, interrupted
+# run is reused. Returns 2 on a checksum mismatch (the file is deleted), 1 on
+# any other failure.
+ollama_fetch_verified() {
+	local asset="$1" dir="$2" expected actual
+	local url="https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/${asset}"
+	local dest="$dir/$asset"
+
+	if ! expected=$(ollama_asset_sha256 "$asset"); then
+		log_error "No pinned sha256 for $asset of Ollama v$OLLAMA_VERSION"
+		return 1
+	fi
+	mkdir -p "$dir" || return 1
+
+	if [[ -f "$dest" ]] && [[ "$(sha256_file "$dest" 2>/dev/null)" == "$expected" ]]; then
+		log_success "Using the verified $asset downloaded earlier"
+		return 0
+	fi
+	rm -f "$dest" "$dest.part"
+
+	log_info "Downloading $url"
+	local progress="--silent"
+	if can_prompt; then
+		progress="--progress-bar"
+	fi
+	if ! curl --fail --location --show-error "$progress" --retry 3 --retry-delay 2 -o "$dest.part" "$url"; then
+		rm -f "$dest.part"
+		log_error "Download of $asset failed"
+		return 1
+	fi
+
+	if ! actual=$(sha256_file "$dest.part"); then
+		rm -f "$dest.part"
+		log_error "Neither sha256sum nor shasum is available, refusing to install an unverified Ollama"
+		return 1
+	fi
+	if [[ "$actual" != "$expected" ]]; then
+		rm -f "$dest.part"
+		log_error "Checksum mismatch for $asset (Ollama v$OLLAMA_VERSION)"
+		echo "  Expected: $expected"
+		echo "  Actual:   $actual"
+		echo "  Nothing was installed. Re-run obolup.sh; if it persists, report it at"
+		echo "  https://github.com/ObolNetwork/obol-stack/issues"
+		return 2
+	fi
+
+	mv -f "$dest.part" "$dest" || return 1
+	log_success "Checksum verified for $asset"
+	return 0
+}
+
+# ollama_version_of <ollama binary> prints the binary's own (client) version.
+# `ollama --version` also asks the server, and prints "Warning: could not
+# connect ... client version is X" when none answers on OLLAMA_HOST (which is
+# the case for the CLI without OLLAMA_HOST once Ollama listens on docker0).
+ollama_version_of() {
+	local out ver
+	out=$(OLLAMA_HOST=127.0.0.1:9 "$1" --version 2>&1 </dev/null || true)
+	ver=$(sed -n 's/.*client version is \([0-9][0-9.]*\).*/\1/p' <<<"$out" | head -n1)
+	if [[ -z "$ver" ]]; then
+		ver=$(sed -n 's/.*ollama version is \([0-9][0-9.]*\).*/\1/p' <<<"$out" | head -n1)
+	fi
+	echo "$ver"
+}
+
+# ollama_stamp_field <field> prints a field of the stamp obolup.sh writes into
+# lib/ollama (version=, bundles=), or nothing.
+ollama_stamp_field() {
+	sed -n "s/^$1=//p" "$OLLAMA_PREFIX/lib/ollama/$OLLAMA_STAMP" 2>/dev/null | head -n1
+}
+
+# ollama_gpu_report prints what GPU Ollama can use and sets OLLAMA_WANT_ROCM
+# (fetch the ROCm libraries: only when the amdgpu kernel driver's /dev/kfd
+# exists) and OLLAMA_NVIDIA_OK. It never installs anything.
+# OBOLUP_SYS_ROOT prefixes /sys and /dev (tests).
+ollama_gpu_report() {
+	local root="${OBOLUP_SYS_ROOT:-}" arch="$1"
+	local nvidia=false amd=false d vendor class
+
+	for d in "$root"/sys/bus/pci/devices/*; do
+		[[ -r "$d/vendor" && -r "$d/class" ]] || continue
+		vendor=$(cat "$d/vendor" 2>/dev/null || true)
+		class=$(cat "$d/class" 2>/dev/null || true)
+		# PCI class 0x03xxxx: display controller.
+		[[ "$class" == 0x03* ]] || continue
+		case "$vendor" in
+		0x10de) nvidia=true ;;
+		0x1002) amd=true ;;
+		esac
+	done
+
+	OLLAMA_WANT_ROCM=false
+	OLLAMA_NVIDIA_OK=false
+	if [[ -e "$root/dev/kfd" ]]; then
+		if [[ "$arch" == "amd64" ]]; then
+			OLLAMA_WANT_ROCM=true
+			log_success "GPU: AMD GPU, ROCm kernel driver present: installing Ollama's ROCm libraries too"
+		else
+			log_warn "GPU: AMD GPU, but Ollama has no ROCm build for $arch: running on CPU"
+		fi
+		return 0
+	fi
+
+	if [[ "$nvidia" == "true" ]]; then
+		if command_exists nvidia-smi && nvidia-smi -L >/dev/null 2>&1; then
+			OLLAMA_NVIDIA_OK=true
+			log_success "GPU: NVIDIA GPU, driver working"
+		else
+			log_warn "GPU: NVIDIA GPU, no driver: running on CPU (guide: $OLLAMA_GPU_GUIDE)"
+			ollama_driver_hint
+		fi
+	elif [[ "$amd" == "true" ]]; then
+		log_warn "GPU: AMD GPU, no ROCm kernel driver (/dev/kfd missing): running on CPU (guide: $OLLAMA_GPU_GUIDE)"
+	elif [[ -f "$root/etc/nv_tegra_release" ]]; then
+		log_warn "GPU: NVIDIA Jetson: obolup.sh does not install the JetPack libraries, running on CPU (guide: $OLLAMA_GPU_GUIDE)"
+	else
+		log_dim "  GPU: CPU only"
+	fi
+}
+
+# ollama_driver_hint: Ollama's own install.sh installs NVIDIA's driver
+# packages whenever it sees an NVIDIA card without a working driver, whether
+# or not the card is supported. If they are on this host (and the driver
+# still does not work), say how to check and remove them. Read-only: it never
+# removes anything.
+ollama_driver_hint() {
+	local root="${OBOLUP_SYS_ROOT:-}" found=()
+
+	if [[ -e "$root/usr/share/keyrings/cuda-archive-keyring.gpg" ]] ||
+		compgen -G "$root/etc/apt/sources.list.d/cuda*" >/dev/null; then
+		found+=("NVIDIA apt repository (cuda-keyring)")
+	fi
+	if command_exists dpkg-query &&
+		[[ "$(dpkg-query -W -f='${Status}' cuda-drivers 2>/dev/null || true)" == "install ok installed" ]]; then
+		found+=("cuda-drivers")
+	fi
+	if grep -qsrE '^[[:space:]]*blacklist[[:space:]]+nouveau' "$root/etc/modprobe.d" "$root/usr/lib/modprobe.d" "$root/lib/modprobe.d"; then
+		found+=("nouveau blacklist")
+	fi
+	[[ ${#found[@]} -gt 0 ]] || return 0
+
+	local IFS=","
+	log_dim "  Found driver packages Ollama's installer may have added (${found[*]}). Check: dpkg -l cuda-keyring cuda-drivers 'nvidia-*'; remove: sudo apt-get purge cuda-drivers cuda-keyring && sudo apt-get autoremove --purge && sudo update-initramfs -u, then reboot"
+}
+
+# ollama_docker_bridge_ip prints the Docker default bridge gateway: what
+# `docker network inspect bridge` reports (this follows a custom "bip"), else
+# the docker0 interface address, else Docker's default 172.17.0.1. The stack's
+# llm/ollama Endpoints resolve host-gateway, which is this same address.
+ollama_docker_bridge_ip() {
+	local ip=""
+	if command_exists docker; then
+		ip=$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}' 2>/dev/null |
+			tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+	fi
+	if [[ -z "$ip" ]] && command_exists ip; then
+		ip=$(ip -4 -o addr show dev docker0 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}' || true)
+	fi
+	echo "${ip:-172.17.0.1}"
+}
+
+# ollama_choose_bind sets OLLAMA_BIND to the address Ollama should listen on
+# (port 11434), or to "" for Ollama's default (127.0.0.1) when the Docker
+# bridge is not the way the cluster reaches the host.
+ollama_choose_bind() {
+	OLLAMA_BIND=""
+	if [[ "${OBOL_BACKEND:-k3d}" == "k3s" ]]; then
+		log_warn "k3s backend: pods reach the host on its primary address, not a Docker bridge,"
+		echo "  so Ollama keeps listening on 127.0.0.1 and the cluster cannot reach it."
+		echo "  To let it, add Environment=\"OLLAMA_HOST=<host address>:11434\" with 'sudo systemctl edit ollama'"
+		echo "  (that address is usually reachable from your network too: firewall port 11434)."
+		return 0
+	fi
+
+	local ip local_ips=""
+	ip=$(ollama_docker_bridge_ip)
+	if command_exists ip; then
+		local_ips=$(ip -4 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1]}' || true)
+	fi
+	if [[ -n "$local_ips" ]] && ! grep -qxF "$ip" <<<"$local_ips"; then
+		if command_exists docker && docker network inspect bridge >/dev/null 2>&1; then
+			log_warn "Docker's bridge address $ip is not on this host (rootless or remote Docker?):"
+			echo "  Ollama keeps listening on 127.0.0.1. Set OLLAMA_HOST for the ollama service yourself"
+			echo "  ('sudo systemctl edit ollama') to an address the cluster can reach."
+			return 0
+		fi
+		log_dim "  Docker's bridge ($ip) is not up yet: Ollama starts listening once Docker creates it"
+	fi
+	OLLAMA_BIND="$ip"
+}
+
+# ollama_unit_content <prefix> <bind> <home> <groups> <pre-start> [models]
+# Prints the systemd unit obolup.sh installs. <bind> empty keeps Ollama's
+# default (127.0.0.1); <groups> are existing GPU device groups (render,
+# video); <pre-start> is an absolute nvidia-modprobe path or empty; [models]
+# is an OLLAMA_MODELS directory set in a drop-in, outside <home>.
+ollama_unit_content() {
+	local prefix="$1" bind="$2" home="$3" groups="$4" prestart="$5" models="${6:-}"
+	local protect_home="yes" rw="$home" p
+	if [[ -n "$models" && "$models" != "$home" && "$models" != "$home"/* ]]; then
+		rw="$home $models"
+	fi
+	# ProtectHome=yes hides /home, /root and /run/user entirely; keep a
+	# directory there reachable (ReadWritePaths makes it writable) with
+	# read-only instead.
+	for p in $rw; do
+		case "$p" in
+		/home/* | /root | /root/* | /run/user/*) protect_home="read-only" ;;
+		esac
+	done
+
+	cat <<EOF
+$OLLAMA_UNIT_MARKER It rewrites this file when its template changes.
+# Override settings with a drop-in ('sudo systemctl edit ollama'), or delete
+# this line to keep your own edits. Models live in $home (the ollama user's
+# home); if you move them (OLLAMA_MODELS), add a ReadWritePaths= for the new
+# path in the same drop-in. Ollama: https://github.com/ollama/ollama (MIT).
+[Unit]
+Description=Ollama (installed by obolup.sh)
+Documentation=https://docs.ollama.com
+# Ollama listens on the Docker bridge address, which exists once Docker runs.
+# Ordered after Docker but not tied to it (no Requires=/BindsTo=/Wants=): if
+# Docker is absent or starts later, the bind fails and systemd retries every
+# 5 seconds for as long as it takes (StartLimitIntervalSec=0).
+After=network-online.target docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=$prefix/bin/ollama serve
+User=ollama
+Group=ollama
+EOF
+	if [[ -n "$groups" ]]; then
+		echo "SupplementaryGroups=$groups"
+	fi
+	if [[ -n "$bind" ]]; then
+		echo "Environment=\"OLLAMA_HOST=$bind:11434\""
+	fi
+	if [[ -n "$prestart" ]]; then
+		# NoNewPrivileges stops the setuid nvidia-modprobe that the NVIDIA
+		# libraries run to create /dev/nvidia-uvm after a cold boot, so do
+		# it here, privileged ("+") and allowed to fail ("-").
+		echo "ExecStartPre=-+$prestart -u -c=0"
+	fi
+	cat <<EOF
+Restart=always
+RestartSec=5
+# Sandboxing. Devices stay visible (no PrivateDevices=/DeviceAllow=) for GPUs.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=$rw
+ProtectHome=$protect_home
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# ollama_dropin_content <bind>: the drop-in that sets the bind address when
+# the unit is not ours (obol-host.conf is obolup.sh's own file name).
+ollama_dropin_content() {
+	cat <<EOF
+$OLLAMA_UNIT_MARKER Ollama listens on the Docker bridge only.
+[Service]
+Environment="OLLAMA_HOST=$1:11434"
+EOF
+}
+
+# ollama_write_root_file <path> <content>: writes a root-owned file
+# atomically (temporary file, then rename).
+ollama_write_root_file() {
+	local path="$1" content="$2"
+	ollama_root mkdir -p "$(dirname "$path")" &&
+		printf '%s\n' "$content" | ollama_root tee "$path.obolup-new" >/dev/null &&
+		ollama_root chmod 644 "$path.obolup-new" &&
+		ollama_root mv -f "$path.obolup-new" "$path"
+}
+
+# ollama_may_change <question>: changes to an existing Ollama service need
+# consent too. Given once (installing or upgrading counts), it covers the rest
+# of the run; without a terminal only OBOL_INSTALL_OLLAMA=true gives it.
+ollama_may_change() {
+	if [[ "$OLLAMA_CONSENTED" == "true" ]]; then
+		return 0
+	fi
+	case "${OBOL_INSTALL_OLLAMA:-}" in
+	true | 1)
+		OLLAMA_CONSENTED=true
+		return 0
 		;;
 	esac
-	log_dim "  Review the script first with: curl -fsSL $OLLAMA_INSTALL_URL | less"
+	if confirm "$1" "y"; then
+		OLLAMA_CONSENTED=true
+		return 0
+	fi
+	log_dim "  Not changed. To apply it later: OBOL_INSTALL_OLLAMA=true obolup.sh"
+	return 1
+}
+
+# ollama_unit_kind prints none | ours | upstream (the unit Ollama's install.sh
+# writes) | other.
+ollama_unit_kind() {
+	local unit="$1"
+	if [[ ! -f "$unit" ]]; then
+		echo "none"
+	elif grep -qF "$OLLAMA_UNIT_MARKER" "$unit"; then
+		echo "ours"
+	elif grep -qx "Description=Ollama Service" "$unit" && grep -q '^ExecStart=.*/ollama serve$' "$unit" &&
+		! grep '^Environment=' "$unit" | grep -qv '^Environment="PATH='; then
+		# Ollama's install.sh template, with no settings added by hand (an
+		# extra Environment= line, e.g. OLLAMA_MODELS, makes it "other").
+		echo "upstream"
+	else
+		echo "other"
+	fi
+}
+
+# ollama_configure_service <binary changed: true|false>
+# Creates the ollama user, installs or updates the unit (or, for a unit that
+# is not ours, the bind drop-in), and (re)starts Ollama when something
+# changed.
+ollama_configure_service() {
+	local binary_changed="$1"
+	local unit="$OLLAMA_UNIT_FILE"
+	local dropin_dir="${unit}.d"
+	local dropin="$dropin_dir/obol-host.conf"
+
+	if ! command_exists systemctl || [[ ! -d /run/systemd/system ]]; then
+		log_warn "No systemd: start Ollama yourself with:"
+		echo "    ${OLLAMA_BIND:+OLLAMA_HOST=$OLLAMA_BIND:11434 }$OLLAMA_PREFIX/bin/ollama serve"
+		return 0
+	fi
+
+	if ! id ollama >/dev/null 2>&1; then
+		ollama_may_change "Create the 'ollama' system user for the service?" || return 0
+		local nologin=/bin/false
+		[[ -x /usr/sbin/nologin ]] && nologin=/usr/sbin/nologin
+		log_info "Creating the 'ollama' system user (home /usr/share/ollama)"
+		ollama_root useradd -r -s "$nologin" -U -m -d /usr/share/ollama ollama || return 1
+	fi
+	local home
+	home=$(getent passwd ollama | cut -d: -f6)
+	home="${home:-/usr/share/ollama}"
+	# ReadWritePaths= must exist or the service fails to start (226/NAMESPACE).
+	if [[ ! -d "$home" ]]; then
+		ollama_root install -d -o ollama -g ollama -m 755 "$home" || return 1
+	fi
+
+	local groups="" g
+	for g in render video; do
+		if getent group "$g" >/dev/null 2>&1; then
+			groups="${groups:+$groups }$g"
+		fi
+	done
+	local prestart=""
+	if [[ "$OLLAMA_NVIDIA_OK" == "true" ]] && command_exists nvidia-modprobe; then
+		prestart=$(command -v nvidia-modprobe)
+	fi
+
+	# An OLLAMA_MODELS set in a drop-in must stay writable under the sandbox.
+	local models=""
+	models=$(cat "$dropin_dir"/*.conf 2>/dev/null | sed -n 's/.*OLLAMA_MODELS=\([^"[:space:]]*\).*/\1/p' | tail -n1 || true)
+
+	local desired kind changed=false
+	desired=$(ollama_unit_content "$OLLAMA_PREFIX" "$OLLAMA_BIND" "$home" "$groups" "$prestart" "$models")
+	kind=$(ollama_unit_kind "$unit")
+
+	if [[ "$kind" == "upstream" ]]; then
+		echo ""
+		log_info "$unit was written by Ollama's own installer"
+		echo "  obolup.sh can replace it with its sandboxed unit (a copy is kept as"
+		echo "  $unit.obolup-backup)."
+		if ollama_may_change "Replace it?"; then
+			ollama_root cp -p "$unit" "$unit.obolup-backup" || return 1
+			kind="none"
+		else
+			log_dim "  Keeping it; obolup.sh only sets the bind address in a drop-in."
+		fi
+	fi
+
+	case "$kind" in
+	none | ours)
+		if [[ "$(cat "$unit" 2>/dev/null || true)" != "$desired" ]]; then
+			if [[ "$kind" == "ours" ]]; then
+				log_info "obolup.sh's Ollama service unit changed${OLLAMA_BIND:+ (Ollama listens on $OLLAMA_BIND:11434)}"
+			else
+				log_info "Installing the ollama service${OLLAMA_BIND:+ (Ollama listens on $OLLAMA_BIND:11434)}"
+			fi
+			ollama_may_change "Write $unit and restart Ollama?" || return 0
+			ollama_write_root_file "$unit" "$desired" || return 1
+			log_success "Wrote $unit"
+			changed=true
+		fi
+		# Older obolup.sh versions wrote OLLAMA_HOST=0.0.0.0 here; a drop-in
+		# overrides the unit, so it goes (unless the bind could not move).
+		if [[ -f "$dropin" && -n "$OLLAMA_BIND" ]]; then
+			log_info "$dropin (from an older obolup.sh) makes Ollama listen on all interfaces"
+			ollama_may_change "Remove it and restart Ollama?" || return 0
+			ollama_root rm -f "$dropin" || return 1
+			log_success "Removed $dropin (it made Ollama listen on all interfaces)"
+			changed=true
+		fi
+		;;
+	*)
+		[[ "$kind" == "other" ]] && log_dim "  $unit is not obolup.sh's: leaving it as it is"
+		if [[ -n "$OLLAMA_BIND" ]] && [[ "$(cat "$dropin" 2>/dev/null || true)" != "$(ollama_dropin_content "$OLLAMA_BIND")" ]]; then
+			log_info "Ollama should listen on the Docker bridge only ($OLLAMA_BIND:11434)"
+			ollama_may_change "Write $dropin and restart Ollama?" || return 0
+			ollama_write_root_file "$dropin" "$(ollama_dropin_content "$OLLAMA_BIND")" || return 1
+			log_success "Wrote $dropin (Ollama listens on $OLLAMA_BIND:11434)"
+			changed=true
+		fi
+		;;
+	esac
+
+	if [[ -f "$dropin" && -z "$OLLAMA_BIND" ]] && grep -q 'OLLAMA_HOST=0.0.0.0' "$dropin"; then
+		log_warn "$dropin makes Ollama listen on all interfaces (Ollama has no authentication)"
+	fi
+	local f
+	for f in "$dropin_dir"/*.conf; do
+		[[ -f "$f" && "$f" != "$dropin" ]] || continue
+		if grep -q 'OLLAMA_HOST' "$f"; then
+			log_warn "$f sets OLLAMA_HOST, which overrides obolup.sh's bind address"
+		fi
+	done
+
+	# Nothing changed: leave the service exactly as it is (also when the
+	# user stopped or disabled it).
+	if [[ "$changed" != "true" && "$binary_changed" != "true" ]]; then
+		if ! systemctl is-active --quiet ollama 2>/dev/null; then
+			log_dim "  The ollama service is not running. Start it with: sudo systemctl enable --now ollama"
+		fi
+		return 0
+	fi
+	if [[ "$changed" == "true" ]]; then
+		ollama_root systemctl daemon-reload || return 1
+	fi
+	if ! systemctl is-enabled --quiet ollama 2>/dev/null; then
+		ollama_root systemctl enable ollama >/dev/null 2>&1 || log_warn "Could not enable the ollama service"
+	fi
+	log_info "Restarting the ollama service"
+	ollama_root systemctl restart ollama || log_warn "Could not restart the ollama service: see 'systemctl status ollama'"
+	return 0
+}
+
+# ollama_configure_shell_env: the ollama CLI talks to 127.0.0.1:11434 unless
+# OLLAMA_HOST says otherwise, so with the server on the Docker bridge it
+# needs OLLAMA_HOST. Offered for the shell profile like the PATH line
+# (configure_path): on consent, with --yes, or with OBOL_MODIFY_PATH=yes.
+# (`obol` finds the docker0 bind by itself.)
+ollama_configure_shell_env() {
+	[[ -n "$OLLAMA_BIND" ]] || return 0
+	local line="export OLLAMA_HOST=$OLLAMA_BIND:11434"
+	local profile
+	profile=$(detect_shell_profile)
+
+	if grep -qxF "$line" "$profile" 2>/dev/null; then
+		log_success "OLLAMA_HOST already set in $profile"
+		return 0
+	fi
+	echo ""
+	log_info "The ollama CLI needs OLLAMA_HOST to reach the server on the Docker bridge:"
+	echo ""
+	echo "    $line"
+	echo ""
+	if grep -qE '^[[:space:]]*(export[[:space:]]+)?OLLAMA_HOST=' "$profile" 2>/dev/null; then
+		log_warn "$profile already sets a different OLLAMA_HOST: change it to the line above"
+		return 0
+	fi
+
+	local add=false
+	if [[ "$ASSUME_YES" == "true" ]] || can_prompt; then
+		if confirm "Add it to $profile?" "y"; then
+			add=true
+		fi
+	elif [[ "${OBOL_MODIFY_PATH:-no}" == "yes" ]]; then
+		add=true
+	fi
+	if [[ "$add" != "true" ]]; then
+		log_dim "  Add it to your shell profile ($profile) yourself, or run it in each shell."
+		return 0
+	fi
+	{
+		echo ""
+		echo "# Added by Obol Stack installer: Ollama listens on the Docker bridge"
+		echo "$line"
+	} >>"$profile"
+	log_success "Added OLLAMA_HOST to $profile (new shells; run the line above for this one)"
+}
+
+# ollama_free_mb <path>: free space (MiB) on the filesystem holding <path>
+# or its nearest existing parent.
+ollama_free_mb() {
+	local p="$1"
+	while [[ ! -e "$p" && "$p" != "/" ]]; do
+		p=$(dirname "$p")
+	done
+	df -Pk "$p" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}'
+}
+
+# ollama_preflight_linux <asset...>: everything the install needs, checked
+# before asking for consent and before downloading anything.
+ollama_preflight_linux() {
+	local missing=() cache need_cache=1700 need_prefix=3000 free
+	command_exists curl || missing+=("curl")
+	command_exists tar || missing+=("tar")
+	if ! command_exists sha256sum && ! command_exists shasum; then
+		missing+=("sha256sum (coreutils)")
+	fi
+	if ! command_exists zstd; then
+		log_error "Ollama's Linux release is a .tar.zst archive and zstd is not installed"
+		echo "  Install zstd with your package manager, then re-run obolup.sh:"
+		echo "    Debian/Ubuntu: sudo apt-get install zstd"
+		echo "    Fedora/RHEL:   sudo dnf install zstd"
+		echo "    Arch:          sudo pacman -S zstd"
+		return 1
+	fi
+	if [[ ${#missing[@]} -gt 0 ]]; then
+		log_error "Installing Ollama needs: ${missing[*]}"
+		return 1
+	fi
+	if [[ "$(id -u)" != "0" ]] && [[ "${OBOLUP_OLLAMA_ROOT:-}" != "direct" ]] && ! sudo_available; then
+		log_warn "Installing Ollama needs sudo, which would prompt for a password without a terminal"
+		return 1
+	fi
+	if [[ "$OLLAMA_WANT_ROCM" == "true" ]]; then
+		need_cache=$((need_cache + 1100))
+		need_prefix=$((need_prefix + 2900))
+	fi
+	cache=$(ollama_cache_dir)
+	free=$(ollama_free_mb "$cache")
+	if [[ -n "$free" && "$free" -lt "$need_cache" ]]; then
+		log_error "Not enough space for the download in $cache: ${free} MiB free, ${need_cache} MiB needed"
+		return 1
+	fi
+	free=$(ollama_free_mb "$OLLAMA_PREFIX/lib")
+	if [[ -n "$free" && "$free" -lt "$need_prefix" ]]; then
+		log_error "Not enough space in $OLLAMA_PREFIX/lib: ${free} MiB free, ${need_prefix} MiB needed"
+		return 1
+	fi
+	return 0
+}
+
+# ollama_swap_into_place <staging>: moves a complete extracted install
+# (<staging>/bin/ollama, <staging>/lib/ollama) over the current one. The old
+# lib/ollama is kept aside until the new binary is in place and restored if
+# any step fails.
+ollama_swap_into_place() {
+	local staging="$1"
+	local lib="$OLLAMA_PREFIX/lib/ollama" bin="$OLLAMA_PREFIX/bin/ollama"
+	local old="$OLLAMA_PREFIX/lib/ollama.obolup-old" newbin="$OLLAMA_PREFIX/bin/.ollama.obolup-new"
+
+	if [[ ! -x "$staging/bin/ollama" || ! -d "$staging/lib/ollama" ]]; then
+		log_error "The extracted Ollama is incomplete; keeping the current install"
+		return 1
+	fi
+	ollama_root install -d -m 755 "$OLLAMA_PREFIX/bin" || return 1
+	ollama_root mv -f "$staging/bin/ollama" "$newbin" || return 1
+	ollama_root rm -rf "$old" || return 1
+	if [[ -e "$lib" ]]; then
+		ollama_root mv "$lib" "$old" || return 1
+	fi
+	if ! ollama_root mv "$staging/lib/ollama" "$lib"; then
+		[[ -e "$old" ]] && ollama_root mv "$old" "$lib"
+		ollama_root rm -f "$newbin"
+		return 1
+	fi
+	if ! ollama_root mv -f "$newbin" "$bin"; then
+		ollama_root rm -rf "$lib"
+		[[ -e "$old" ]] && ollama_root mv "$old" "$lib"
+		ollama_root rm -f "$newbin"
+		return 1
+	fi
+	ollama_root rm -rf "$old" "$staging"
+	return 0
+}
+
+# ollama_install_linux_payload <arch>: download, verify, extract into a
+# staging directory next to lib/ollama, check the new binary runs, swap.
+ollama_install_linux_payload() {
+	local arch="$1" cache asset assets status
+	local staging="$OLLAMA_PREFIX/lib/ollama.obolup-new"
+	local lib="$OLLAMA_PREFIX/lib/ollama" old="$OLLAMA_PREFIX/lib/ollama.obolup-old"
+
+	assets=("ollama-linux-${arch}.tar.zst")
+	if [[ "$OLLAMA_WANT_ROCM" == "true" ]]; then
+		assets+=("ollama-linux-${arch}-rocm.tar.zst")
+	fi
+
+	cache=$(ollama_cache_dir)
+	for asset in "${assets[@]}"; do
+		status=0
+		ollama_fetch_verified "$asset" "$cache" || status=$?
+		[[ "$status" -eq 0 ]] || return "$status"
+	done
+
+	# An interrupted earlier swap can leave the old install aside: restore it.
+	if [[ ! -e "$lib" && -d "$old" ]]; then
+		ollama_root mv "$old" "$lib" || return 1
+	fi
+	ollama_root rm -rf "$staging" || return 1
+	ollama_root install -d -m 755 "$OLLAMA_PREFIX/lib" "$staging" || return 1
+
+	log_info "Extracting Ollama v$OLLAMA_VERSION"
+	for asset in "${assets[@]}"; do
+		if ! zstd -dc "$cache/$asset" | ollama_root tar -xf - -C "$staging" --no-same-owner; then
+			log_error "Could not extract $asset; keeping the current install"
+			ollama_root rm -rf "$staging"
+			return 1
+		fi
+	done
+
+	local got
+	got=$(ollama_version_of "$staging/bin/ollama")
+	if [[ "$got" != "$OLLAMA_VERSION" ]]; then
+		log_error "The extracted Ollama reports version '${got:-none}', expected $OLLAMA_VERSION; keeping the current install"
+		ollama_root rm -rf "$staging"
+		return 1
+	fi
+
+	local bundles="base"
+	[[ "$OLLAMA_WANT_ROCM" == "true" ]] && bundles="base rocm"
+	printf 'version=%s\nbundles=%s\n' "$OLLAMA_VERSION" "$bundles" |
+		ollama_root tee "$staging/lib/ollama/$OLLAMA_STAMP" >/dev/null || return 1
+
+	if ! ollama_swap_into_place "$staging"; then
+		ollama_root rm -rf "$staging"
+		log_error "Could not move the new Ollama into place; the previous install is unchanged"
+		return 1
+	fi
+	for asset in "${assets[@]}"; do
+		rm -f "$cache/$asset"
+	done
+	return 0
+}
+
+# Describe what installing Ollama does before asking.
+describe_ollama_installer() {
+	echo "  obolup.sh installs Ollama v$OLLAMA_VERSION from its GitHub release and"
+	echo "  verifies the download against a pinned sha256 first. It:"
+	case "$(uname -s)" in
+	Darwin*)
+		echo "    • replaces /Applications/Ollama.app (~230 MB download) and starts it"
+		;;
+	Linux*)
+		echo "    • installs ollama into $OLLAMA_PREFIX/bin and $OLLAMA_PREFIX/lib/ollama (sudo, ~1.5 GB"
+		echo "      download; ~1 GB more for AMD ROCm), keeping the old copy until the new one works"
+		echo "    • creates an 'ollama' system user if missing, and a sandboxed systemd service"
+		echo "      that listens on the Docker bridge only${OLLAMA_BIND:+ ($OLLAMA_BIND:11434)}"
+		echo "    • never installs GPU drivers or packages"
+		;;
+	esac
 }
 
 # Print how to install or upgrade Ollama later.
 print_ollama_later() {
 	echo ""
-	echo "  Install it later with either of:"
-	echo "    curl -fsSL $OLLAMA_INSTALL_URL | OLLAMA_VERSION=$OLLAMA_VERSION sh"
+	echo "  Install or upgrade Ollama later with:"
 	echo "    OBOL_INSTALL_OLLAMA=true obolup.sh"
-	echo "  Then pull a model: obol model pull"
+	echo "  or install it yourself: https://ollama.com/download"
 	echo ""
 }
 
 # ollama_consent <question>
 # Ollama is optional, so it is installed or upgraded only on explicit consent:
 # OBOL_INSTALL_OLLAMA=true, or "y" at a terminal prompt (default No).
-# --yes does not imply it, and without a terminal the answer is No.
+# --yes alone does not install it.
 ollama_consent() {
 	local question="$1" choice=""
 	case "${OBOL_INSTALL_OLLAMA:-}" in
-	1 | true | yes)
+	true | 1)
 		log_info "OBOL_INSTALL_OLLAMA set — $question yes"
+		OLLAMA_CONSENTED=true
 		return 0
 		;;
-	0 | false | no)
-		return 1
-		;;
 	esac
-	if [[ "$ASSUME_YES" == "true" ]]; then
-		log_dim "  --yes does not install Ollama; set OBOL_INSTALL_OLLAMA=true to include it"
-		return 1
-	fi
 	if ! can_prompt; then
-		log_dim "  Non-interactive: not installing Ollama (set OBOL_INSTALL_OLLAMA=true to include it)"
+		if [[ "$ASSUME_YES" == "true" ]]; then
+			log_dim "  --yes does not install Ollama; set OBOL_INSTALL_OLLAMA=true to include it"
+		else
+			log_dim "  Non-interactive: not installing Ollama (set OBOL_INSTALL_OLLAMA=true to include it)"
+		fi
 		return 1
 	fi
 	prompt_read choice "  $question [y/N]: " "n"
-	[[ "$choice" == [Yy]* ]]
-}
-
-# Run Ollama's official installer for the pinned version.
-run_ollama_installer() {
-	if [[ "$(uname -s)" == "Linux" ]] && ! sudo_available; then
-		log_warn "Ollama's installer needs sudo, which would prompt for a password without a terminal — skipping"
-		print_ollama_later
-		return 1
-	fi
-	env OLLAMA_VERSION="$OLLAMA_VERSION" bash -c "curl -fsSL $OLLAMA_INSTALL_URL | sh"
-}
-
-# Configure Ollama to listen on 0.0.0.0 so k3d containers can reach it.
-# On macOS, Docker Desktop routes host.docker.internal through the hypervisor,
-# so Ollama's bind address doesn't matter. On Linux, k3d uses the docker
-# bridge network, so Ollama must accept connections from the bridge gateway IP.
-configure_ollama_host_binding() {
-	# Only needed on Linux with systemd
-	[[ "$(uname -s)" != "Linux" ]] && return 0
-	command_exists systemctl || return 0
-	systemctl list-unit-files ollama.service >/dev/null 2>&1 || return 0
-
-	local override_dir="/etc/systemd/system/ollama.service.d"
-	local override_file="$override_dir/obol-host.conf"
-
-	# Skip if already configured
-	if [[ -f "$override_file" ]]; then
+	if [[ "$choice" == [Yy]* ]]; then
+		OLLAMA_CONSENTED=true
 		return 0
 	fi
-
-	echo ""
-	log_info "Ollama must listen on 0.0.0.0 for the k3d cluster to reach it"
-	echo "  This writes $override_file, which makes Ollama listen on all"
-	echo "  network interfaces, and restarts the ollama service if it is running."
-
-	local can_configure=false
-	if ! sudo_available; then
-		log_warn "Skipping: sudo needs a password and there is no terminal to enter it"
-	elif confirm "Configure and restart Ollama now?" "y"; then
-		can_configure=true
-	else
-		log_warn "Skipping Ollama host binding"
-	fi
-
-	if [[ "$can_configure" != "true" ]]; then
-		echo ""
-		echo "  To do it yourself, run:"
-		echo "    sudo mkdir -p $override_dir"
-		printf '    %s\n' "printf '[Service]\\nEnvironment=\"OLLAMA_HOST=0.0.0.0\"\\n' | sudo tee $override_file"
-		echo "    sudo systemctl daemon-reload && sudo systemctl restart ollama"
-		echo ""
-		return 0
-	fi
-
-	if sudo_cmd mkdir -p "$override_dir" &&
-		sudo_cmd tee "$override_file" >/dev/null <<'OVERRIDE'
-[Service]
-Environment="OLLAMA_HOST=0.0.0.0"
-OVERRIDE
-	then
-		sudo_cmd systemctl daemon-reload
-		if systemctl is-active --quiet ollama; then
-			log_warn "Restarting Ollama service to apply new bind address..."
-			sudo_cmd systemctl restart ollama 2>/dev/null || true
-		fi
-		log_success "Ollama configured to listen on all interfaces"
-	else
-		log_warn "Could not configure Ollama host binding (non-fatal)"
-		echo "  Manually set OLLAMA_HOST=0.0.0.0 in your Ollama config"
-	fi
+	return 1
 }
 
-# Check whether the Ollama server answers and print how to start it if not.
-check_ollama_server() {
-	if curl -sf http://localhost:11434/api/tags >/dev/null 2>&1; then
-		log_success "Ollama server is running"
-	else
-		log_warn "Ollama is installed but the server is not running"
-		echo ""
-		case "$(uname -s)" in
-		Darwin*)
-			echo "  Start it with: open -a Ollama"
-			;;
-		Linux*)
-			echo "  Start it with: ollama serve"
-			;;
-		esac
-		echo ""
-	fi
-}
-
-# Install or upgrade Ollama (host runtime for local AI inference).
-# Unlike the pinned tools, Ollama is a full application with a background
-# server (Ollama.app on macOS, a systemd service on Linux), so it is optional
-# and only installed with explicit consent (see ollama_consent). We delegate
-# to Ollama's official installer rather than downloading a binary ourselves.
-install_ollama() {
-	local target_version="$OLLAMA_VERSION"
-
-	# Check for existing ollama installation
-	if command_exists ollama; then
-		local version
-		version=$(ollama --version 2>/dev/null | sed 's/ollama version is //' || echo "unknown")
-
-		if [[ -z "$version" || "$version" == "unknown" ]]; then
-			log_success "Ollama already installed (version unknown)"
-			check_ollama_server
+# ollama_wait_server <host> <seconds>: wait for the API to answer.
+ollama_wait_server() {
+	local host="$1" tries="$2" i
+	for i in $(seq 1 "$tries"); do
+		if curl -sf --max-time 2 "http://$host:11434/api/version" >/dev/null 2>&1; then
 			return 0
 		fi
-
-		if version_ge "$version" "$target_version"; then
-			log_success "Ollama v$version is up to date"
-			configure_ollama_host_binding
-			check_ollama_server
-			return 0
+		if [[ "$i" -lt "$tries" ]]; then
+			sleep 1
 		fi
-
-		log_warn "Ollama v$version is older than pinned v$target_version"
-		describe_ollama_installer
-		if ! ollama_consent "Upgrade Ollama to v$target_version?"; then
-			log_warn "Skipping Ollama upgrade"
-			echo "  Upgrade later with: curl -fsSL $OLLAMA_INSTALL_URL | OLLAMA_VERSION=$target_version sh"
-			check_ollama_server
-			return 0
-		fi
-
-		log_info "Upgrading Ollama to v$target_version..."
-		echo ""
-		if run_ollama_installer; then
-			echo ""
-			log_success "Ollama upgraded to v$target_version"
-			configure_ollama_host_binding
-		else
-			log_warn "Ollama upgrade did not complete — continuing with v$version"
-		fi
-		check_ollama_server
-		return 0
-	fi
-
-	# Ollama not found — ask the user whether to install it
-	echo ""
-	log_info "Ollama is not installed (optional)"
-	echo ""
-	echo "  Ollama provides local AI inference for the Obol Stack."
-	echo "  Without it, you can still use cloud providers (Anthropic, OpenAI)"
-	echo "  via 'obol model setup'."
-	echo ""
-	describe_ollama_installer
-	echo ""
-
-	if ! ollama_consent "Install Ollama v$target_version now?"; then
-		log_warn "Skipping Ollama — local AI inference will be unavailable"
-		print_ollama_later
-		return 0
-	fi
-
-	log_info "Installing Ollama v$target_version..."
-	echo ""
-	if ! run_ollama_installer; then
-		log_warn "Ollama installation did not complete"
-		echo ""
-		echo "  Install manually: https://ollama.com/download"
-		echo ""
-		return 1
-	fi
-
-	echo ""
-	log_success "Ollama v$target_version installed"
-	configure_ollama_host_binding
-
-	# On macOS, the installer starts Ollama.app automatically.
-	# On Linux with systemd, the installer enables and starts the service.
-	# Give it a moment to come up.
-	local attempts=0
-	while [[ $attempts -lt 10 ]]; do
-		if curl -sf http://localhost:11434/api/tags >/dev/null 2>&1; then
-			log_success "Ollama server is running"
-			echo ""
-			echo "  Pull a model later with: obol model pull"
-			echo ""
-			return 0
-		fi
-		sleep 1
-		attempts=$((attempts + 1))
 	done
+	return 1
+}
 
-	log_warn "Ollama installed but server not yet responding"
-	echo ""
+# check_ollama_server [seconds]: report whether the Ollama server answers
+# (waiting up to [seconds], default 1, e.g. after a restart) and how to start
+# it if not.
+check_ollama_server() {
+	local host="${OLLAMA_BIND:-127.0.0.1}"
+	if ollama_wait_server "$host" "${1:-1}"; then
+		log_success "Ollama server is running on $host:11434"
+		return 0
+	fi
+	log_warn "The Ollama server does not answer on $host:11434"
 	case "$(uname -s)" in
-	Darwin*)
-		echo "  Start it with: open -a Ollama"
-		;;
-	Linux*)
-		echo "  Start it with: ollama serve"
+	Darwin*) echo "  Start it with: open -a Ollama" ;;
+	Linux*) echo "  Check it with: systemctl status ollama; journalctl -u ollama -e" ;;
+	esac
+	return 0
+}
+
+# install_ollama_linux: see the section comment above.
+install_ollama_linux() {
+	local arch
+	case "$(uname -m)" in
+	x86_64) arch="amd64" ;;
+	aarch64 | arm64) arch="arm64" ;;
+	*)
+		log_warn "Ollama: unsupported architecture $(uname -m)"
+		return 1
 		;;
 	esac
-	echo "  Then pull a model with: obol model pull"
-	echo ""
+
+	local bin="$OLLAMA_PREFIX/bin/ollama" other=""
+	other=$(command -v ollama 2>/dev/null || true)
+	if [[ ! -x "$bin" && -n "$other" ]]; then
+		log_warn "Ollama found at $other (v$(ollama_version_of "$other")), not installed by obolup.sh: leaving it alone"
+		echo "  The k3d cluster reaches Ollama on the Docker bridge ($(ollama_docker_bridge_ip):11434);"
+		echo "  make it listen there (OLLAMA_HOST), not on 0.0.0.0."
+		return 0
+	fi
+
+	ollama_choose_bind
+	ollama_gpu_report "$arch"
+
+	local installed="" bundles="" need=false question=""
+	if [[ -x "$bin" ]]; then
+		installed=$(ollama_stamp_field version)
+		bundles=$(ollama_stamp_field bundles)
+		[[ -n "$installed" ]] || installed=$(ollama_version_of "$bin")
+		# Ollama's install.sh adds lib/ollama/rocm* for AMD GPUs too.
+		if compgen -G "$OLLAMA_PREFIX/lib/ollama/rocm*" >/dev/null; then
+			bundles="$bundles rocm"
+		fi
+	fi
+
+	if [[ -z "$installed" && -x "$bin" ]]; then
+		log_warn "Ollama at $bin (version unknown)"
+		need=true
+		question="Reinstall Ollama v$OLLAMA_VERSION?"
+	elif [[ -z "$installed" ]]; then
+		log_info "Ollama is not installed (optional)"
+		echo ""
+		echo "  Ollama provides local AI inference for the Obol Stack."
+		echo "  Without it, use cloud models via 'obol model setup'."
+		echo ""
+		need=true
+		question="Install Ollama v$OLLAMA_VERSION now?"
+	elif [[ "$installed" == "$OLLAMA_VERSION" ]]; then
+		if [[ "$OLLAMA_WANT_ROCM" == "true" && "$bundles" != *rocm* ]]; then
+			log_warn "Ollama v$installed is installed without the ROCm libraries"
+			need=true
+			question="Reinstall Ollama v$OLLAMA_VERSION with ROCm?"
+		else
+			log_success "Ollama v$installed is up to date"
+		fi
+	elif version_ge "$installed" "$OLLAMA_VERSION"; then
+		log_success "Ollama v$installed is newer than the pinned v$OLLAMA_VERSION: leaving it"
+	else
+		log_warn "Ollama v$installed is older than pinned v$OLLAMA_VERSION"
+		need=true
+		question="Upgrade Ollama to v$OLLAMA_VERSION?"
+	fi
+
+	local binary_changed=false
+	if [[ "$need" == "true" ]]; then
+		describe_ollama_installer
+		echo ""
+		if ! ollama_preflight_linux; then
+			print_ollama_later
+			[[ -n "$installed" ]] || return 1
+		elif ! ollama_consent "$question"; then
+			log_warn "Skipping Ollama${installed:+ upgrade}"
+			print_ollama_later
+			[[ -n "$installed" ]] || return 1
+		else
+			local status=0
+			ollama_install_linux_payload "$arch" || status=$?
+			if [[ "$status" -ne 0 ]]; then
+				log_warn "Ollama v$OLLAMA_VERSION was not installed${installed:+; v$installed is unchanged}"
+				[[ -n "$installed" ]] || return 1
+			else
+				log_success "Ollama v$OLLAMA_VERSION installed in $OLLAMA_PREFIX"
+				binary_changed=true
+			fi
+		fi
+	fi
+
+	# The service (and the bind address) is configured for any Ollama in
+	# $OLLAMA_PREFIX, also when the binary is already up to date.
+	if [[ "$OLLAMA_CONSENTED" != "true" ]] && ! sudo_available; then
+		log_warn "Not checking the ollama service: sudo needs a password and there is no terminal"
+		return 0
+	fi
+	ollama_configure_service "$binary_changed" || log_warn "Could not configure the ollama service (non-fatal)"
+	check_ollama_server 15
+	# Only once the server really answers on the bridge: a profile line
+	# pointing at an address nothing listens on would break the CLI.
+	if [[ -n "$OLLAMA_BIND" ]] && ollama_wait_server "$OLLAMA_BIND" 1; then
+		ollama_configure_shell_env
+	fi
 	return 0
+}
+
+# install_ollama_macos: the signed Ollama.app from the release, verified
+# against its pinned sha256 and swapped into /Applications. Ollama's own
+# defaults are kept: Docker Desktop reaches the app's 127.0.0.1:11434 through
+# host.docker.internal, which is what the stack's llm/ollama Endpoints use.
+install_ollama_macos() {
+	local app="/Applications/Ollama.app" installed="" other
+	if [[ -d "$app" ]]; then
+		installed=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)
+	else
+		other=$(command -v ollama 2>/dev/null || true)
+		if [[ -n "$other" ]]; then
+			log_success "Ollama found at $other (v$(ollama_version_of "$other")), not the app: leaving it alone"
+			echo "  (Homebrew: brew upgrade ollama)"
+			check_ollama_server
+			return 0
+		fi
+	fi
+
+	local question
+	if [[ -z "$installed" ]]; then
+		log_info "Ollama is not installed (optional)"
+		echo ""
+		echo "  Ollama provides local AI inference for the Obol Stack."
+		echo "  Without it, use cloud models via 'obol model setup'."
+		echo ""
+		question="Install Ollama v$OLLAMA_VERSION now?"
+	elif version_ge "$installed" "$OLLAMA_VERSION"; then
+		log_success "Ollama v$installed is up to date"
+		check_ollama_server
+		return 0
+	else
+		log_warn "Ollama v$installed is older than pinned v$OLLAMA_VERSION"
+		question="Upgrade Ollama to v$OLLAMA_VERSION?"
+	fi
+
+	describe_ollama_installer
+	echo ""
+	if [[ ! -w /Applications ]]; then
+		log_warn "/Applications is not writable by $(id -un): install Ollama from https://ollama.com/download"
+		[[ -n "$installed" ]] && return 0
+		return 1
+	fi
+	if ! command_exists curl || ! command_exists ditto; then
+		log_warn "Installing Ollama needs curl and ditto"
+		return 1
+	fi
+	if ! ollama_consent "$question"; then
+		log_warn "Skipping Ollama${installed:+ upgrade}"
+		print_ollama_later
+		[[ -n "$installed" ]] && return 0
+		return 1
+	fi
+
+	local cache status=0
+	cache=$(ollama_cache_dir)
+	ollama_fetch_verified "Ollama-darwin.zip" "$cache" || status=$?
+	if [[ "$status" -ne 0 ]]; then
+		[[ -n "$installed" ]] && return 0
+		return 1
+	fi
+
+	local staging="/Applications/.Ollama.obolup-new"
+	rm -rf "$staging"
+	if ! ditto -x -k "$cache/Ollama-darwin.zip" "$staging" || [[ ! -d "$staging/Ollama.app" ]]; then
+		log_error "Could not unpack Ollama-darwin.zip; keeping the current install"
+		rm -rf "$staging"
+		[[ -n "$installed" ]] && return 0
+		return 1
+	fi
+
+	local was_running=false
+	if pgrep -x Ollama >/dev/null 2>&1; then
+		was_running=true
+		osascript -e 'tell application "Ollama" to quit' >/dev/null 2>&1 || true
+		sleep 2
+		pkill -x Ollama 2>/dev/null || true
+	fi
+	if [[ -d "$app" ]] && ! mv "$app" "$staging/Ollama.app.old"; then
+		log_error "Could not move the old Ollama.app aside; keeping it"
+		rm -rf "$staging"
+		return 0
+	fi
+	if ! mv "$staging/Ollama.app" "$app"; then
+		[[ -d "$staging/Ollama.app.old" ]] && mv "$staging/Ollama.app.old" "$app"
+		log_error "Could not move the new Ollama.app into place; the previous install is unchanged"
+		rm -rf "$staging"
+		return 0
+	fi
+	rm -rf "$staging"
+	rm -f "$cache/Ollama-darwin.zip"
+	log_success "Ollama v$OLLAMA_VERSION installed in $app"
+
+	local cli="$app/Contents/Resources/ollama"
+	if [[ "$(readlink /usr/local/bin/ollama 2>/dev/null || true)" != "$cli" ]]; then
+		if [[ -w /usr/local/bin ]]; then
+			ln -sf "$cli" /usr/local/bin/ollama && log_success "Linked /usr/local/bin/ollama"
+		else
+			log_dim "  For the ollama command: sudo ln -sf $cli /usr/local/bin/ollama (or let Ollama.app offer it)"
+		fi
+	fi
+
+	if [[ -z "$installed" || "$was_running" == "true" ]]; then
+		open -a Ollama --args hidden 2>/dev/null || true
+	fi
+	check_ollama_server 15
+	echo "  Then pull a model with: obol model pull"
+	return 0
+}
+
+# Install or upgrade Ollama (optional; only with consent, see ollama_consent).
+install_ollama() {
+	case "$(uname -s)" in
+	Linux*) install_ollama_linux ;;
+	Darwin*) install_ollama_macos ;;
+	*) return 0 ;;
+	esac
 }
 
 # Install all dependencies
@@ -1690,5 +2479,8 @@ main() {
 	log_success "Setup complete!"
 }
 
-# Run main
-main
+# Run main. OBOLUP_SOURCE_ONLY=1 only defines the functions (tests source
+# the script); curl | bash and ./obolup.sh always run the installer.
+if [[ "${OBOLUP_SOURCE_ONLY:-}" != "1" ]]; then
+	main "$@"
+fi

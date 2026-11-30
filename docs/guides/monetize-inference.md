@@ -54,7 +54,7 @@ BUYER (curl / blockrun-llm SDK)
 
 - **Docker** -- [Docker Engine](https://docs.docker.com/engine/install/) (Linux) or [Docker Desktop](https://docs.docker.com/desktop/) (macOS)
 - **Obol Stack** -- installed via `curl -fsSL https://stack.obol.org | bash`
-- **Ollama** -- running on the host (`ollama serve`)
+- **Ollama** -- running on the host (installed by `obolup.sh` when you say yes, or `OBOL_INSTALL_OLLAMA=true obolup.sh`; on Linux it then listens on the Docker bridge, e.g. `172.17.0.1:11434`, so set `OLLAMA_HOST` as obolup prints)
 - **Base Sepolia wallet** -- with ETH for gas and USDC for testing payments
   - USDC (Base Sepolia): `0x036CbD53842c5426634e7929541eC2318f3dCF7e`
   - Faucets: [docs.base.org/tools/faucets](https://docs.base.org/tools/faucets)
@@ -87,7 +87,7 @@ Verify the key components:
 | x402 verifier | `obol kubectl get pods -n x402` | 2 replicas Running |
 | Traefik gateway | `obol kubectl get gateway -n traefik` | traefik-gateway |
 | LiteLLM running | `obol kubectl get pods -n llm` | Running |
-| Ollama reachable | `curl -s http://localhost:11434/api/tags` | JSON model list |
+| Ollama reachable | `obol doctor` (Ollama line), or `curl -s http://${OLLAMA_HOST:-localhost:11434}/api/tags` | JSON model list |
 
 ### 1.2 Pull a Model
 
@@ -101,7 +101,7 @@ ollama pull qwen3.5:9b
 ollama pull qwen3.5:4b
 
 # Verify it's available
-curl -s http://localhost:11434/api/tags | python3 -m json.tool
+curl -s http://${OLLAMA_HOST:-localhost:11434}/api/tags | python3 -m json.tool
 ```
 
 `obol stack up` automatically configures LiteLLM with all available Ollama models (no manual `obol model setup` needed). If you pull a new model after the cluster is running, restart LiteLLM to pick it up:
@@ -824,7 +824,7 @@ obol kubectl run -n x402 curl-test --rm -it --restart=Never \
 Verify the model is available in your host Ollama:
 
 ```bash
-curl -s http://localhost:11434/api/tags | python3 -c "import sys,json; [print(m['name']) for m in json.load(sys.stdin)['models']]"
+curl -s http://${OLLAMA_HOST:-localhost:11434}/api/tags | python3 -c "import sys,json; [print(m['name']) for m in json.load(sys.stdin)['models']]"
 ```
 
 LiteLLM discovers models from the configured providers. If you pulled a model after the cluster started, you may need to restart LiteLLM:
