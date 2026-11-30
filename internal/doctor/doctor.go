@@ -47,6 +47,8 @@ type Result struct {
 	Message string `json:"message"`
 	// Fix is the exact command (or step) that resolves a warn/fail.
 	Fix string `json:"fix,omitempty"`
+	// Hint is a tip shown under an ok/info result (it fixes nothing).
+	Hint string `json:"hint,omitempty"`
 	// Fixable means `obol doctor --fix` can repair it; Fixed that it did.
 	Fixable bool `json:"fixable,omitempty"`
 	Fixed   bool `json:"fixed,omitempty"`

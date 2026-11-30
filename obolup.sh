@@ -933,6 +933,11 @@ OLLAMA_CONSENTED=false
 OLLAMA_WANT_ROCM=false
 OLLAMA_NVIDIA_OK=false
 OLLAMA_BIND=""
+# Set by ollama_configure_shell_env when the ollama CLI needs an
+# OLLAMA_HOST line that obolup.sh did not add (for the end-of-run summary).
+OLLAMA_ENV_LINE=""
+OLLAMA_ENV_REASON=""
+OLLAMA_ENV_SHOWN=false
 
 # ollama_root runs one step of the Linux Ollama install as root.
 # install_ollama_linux checks sudo_available before the first step; checking
@@ -1043,9 +1048,11 @@ ollama_version_of() {
 }
 
 # ollama_stamp_field <field> prints a field of the stamp obolup.sh writes into
-# lib/ollama (version=, bundles=), or nothing.
+# lib/ollama (version=, bundles=), or nothing. Always succeeds: it runs in
+# $(…) under set -euo pipefail, and a missing stamp (Ollama installed by
+# its own installer) must not end the script.
 ollama_stamp_field() {
-	sed -n "s/^$1=//p" "$OLLAMA_PREFIX/lib/ollama/$OLLAMA_STAMP" 2>/dev/null | head -n1
+	sed -n "s/^$1=//p" "$OLLAMA_PREFIX/lib/ollama/$OLLAMA_STAMP" 2>/dev/null | head -n1 || true
 }
 
 # ollama_gpu_report prints what GPU Ollama can use and sets OLLAMA_WANT_ROCM
@@ -1457,11 +1464,14 @@ ollama_configure_shell_env() {
 	echo ""
 	if grep -qE '^[[:space:]]*(export[[:space:]]+)?OLLAMA_HOST=' "$profile" 2>/dev/null; then
 		log_warn "$profile already sets a different OLLAMA_HOST: change it to the line above"
+		OLLAMA_ENV_LINE="$line"
+		OLLAMA_ENV_REASON="$profile sets a different OLLAMA_HOST: change it to this line."
 		return 0
 	fi
 
-	local add=false
+	local add=false asked=false
 	if [[ "$ASSUME_YES" == "true" ]] || can_prompt; then
+		asked=true
 		if confirm "Add it to $profile?" "y"; then
 			add=true
 		fi
@@ -1470,6 +1480,12 @@ ollama_configure_shell_env() {
 	fi
 	if [[ "$add" != "true" ]]; then
 		log_dim "  Add it to your shell profile ($profile) yourself, or run it in each shell."
+		OLLAMA_ENV_LINE="$line"
+		if [[ "$asked" == "true" ]]; then
+			OLLAMA_ENV_REASON="Not added to $profile (you declined): add it there yourself, or run it in each shell."
+		else
+			OLLAMA_ENV_REASON="obolup.sh could not ask (no terminal), so it did not add it to $profile: add it there yourself (or re-run with OBOL_MODIFY_PATH=yes)."
+		fi
 		return 0
 	fi
 	{
@@ -1480,6 +1496,22 @@ ollama_configure_shell_env() {
 	log_success "Added OLLAMA_HOST to $profile (new shells; run the line above for this one)"
 }
 
+# print_ollama_env_reminder repeats, at the end of the run, the OLLAMA_HOST
+# line a bare `ollama` command now needs, when obolup.sh moved Ollama to the
+# Docker bridge but did not add the line to the shell profile.
+print_ollama_env_reminder() {
+	[[ -n "$OLLAMA_ENV_LINE" && "$OLLAMA_ENV_SHOWN" != "true" ]] || return 0
+	OLLAMA_ENV_SHOWN=true
+	[[ "${OLLAMA_HOST:-}" != "${OLLAMA_ENV_LINE#export OLLAMA_HOST=}" ]] || return 0
+	echo ""
+	log_warn "Ollama listens on the Docker bridge now, so a bare 'ollama' command (ollama list, ollama pull …) needs:"
+	echo ""
+	echo "    $OLLAMA_ENV_LINE"
+	echo ""
+	log_dim "  $OLLAMA_ENV_REASON"
+	return 0
+}
+
 # ollama_free_mb <path>: free space (MiB) on the filesystem holding <path>
 # or its nearest existing parent.
 ollama_free_mb() {
@@ -1487,7 +1519,7 @@ ollama_free_mb() {
 	while [[ ! -e "$p" && "$p" != "/" ]]; do
 		p=$(dirname "$p")
 	done
-	df -Pk "$p" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}'
+	df -Pk "$p" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}' || true
 }
 
 # ollama_preflight_linux <asset...>: everything the install needs, checked
@@ -2061,7 +2093,7 @@ detect_shell_profile() {
 	fi
 
 	# Shell-specific detection based on $SHELL
-	if [[ "${SHELL}" == *"bash"* ]]; then
+	if [[ "${SHELL:-}" == *"bash"* ]]; then
 		# Bash: prefer .bashrc (interactive shells), fallback to .bash_profile (login shells)
 		if [[ -f "$HOME/.bashrc" ]]; then
 			echo "$HOME/.bashrc"
@@ -2070,7 +2102,7 @@ detect_shell_profile() {
 			echo "$HOME/.bash_profile"
 			return 0
 		fi
-	elif [[ "${SHELL}" == *"zsh"* ]]; then
+	elif [[ "${SHELL:-}" == *"zsh"* ]]; then
 		# Zsh: prefer .zshrc (interactive), fallback to .zprofile (login)
 		local zdotdir="${ZDOTDIR:-$HOME}"
 		if [[ -f "$zdotdir/.zshrc" ]]; then
@@ -2285,6 +2317,7 @@ upgrade_running_stack() {
 	log_info "Check what is wrong with: obol doctor"
 	log_info "Then retry with:          obol stack up"
 	echo ""
+	print_ollama_env_reminder # main stops here under set -e
 	return 1
 }
 
@@ -2341,6 +2374,7 @@ print_instructions() {
 			log_info "Check what is wrong with: obol doctor"
 			log_info "Then retry with:          obol stack up"
 			echo ""
+			print_ollama_env_reminder # main stops here under set -e
 			return 1
 		fi
 		log_dim "  Not starting the stack now. Start it later with:"
@@ -2399,6 +2433,7 @@ print_instructions() {
 	echo "    obol stack up"
 	echo "    obol agent init"
 	echo ""
+	print_ollama_env_reminder # main stops here under set -e
 	return 1
 }
 
@@ -2474,6 +2509,7 @@ main() {
 	configure_hosts_file
 	configure_path
 	print_instructions "$install_mode"
+	print_ollama_env_reminder
 
 	echo ""
 	log_success "Setup complete!"

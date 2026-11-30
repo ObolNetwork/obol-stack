@@ -461,6 +461,11 @@ func TestUpgrade_LocalChartDowngradeNote(t *testing.T) {
 	if want := "Note: chart 0.24.0 is older than the deployed 0.24.1-test, so this is a downgrade"; !strings.Contains(env.stdout.String(), want) {
 		t.Errorf("missing %q in:\n%s", want, env.stdout)
 	}
+
+	// No "new chart settings" to point at after a downgrade.
+	if out := env.stdout.String(); strings.Contains(out, "New chart settings") || !strings.Contains(out, "values.yaml was not changed.") {
+		t.Errorf("closing line after a downgrade:\n%s", out)
+	}
 }
 
 func TestUpgrade_RepoChartDowngradeNote(t *testing.T) {
@@ -482,6 +487,11 @@ func TestUpgrade_RepoChartDowngradeNote(t *testing.T) {
 	if want := "Note: chart 0.22.0 is older than the deployed 0.23.0, so this is a downgrade"; !strings.Contains(env.stdout.String(), want) {
 		t.Errorf("missing %q in:\n%s", want, env.stdout)
 	}
+
+	// No "new chart settings" to point at after a downgrade.
+	if out := env.stdout.String(); strings.Contains(out, "New chart settings") || !strings.Contains(out, "values.yaml was not changed.") {
+		t.Errorf("closing line after a downgrade:\n%s", out)
+	}
 }
 
 func TestList_SkipsNonAppStateDirs(t *testing.T) {
@@ -498,5 +508,26 @@ func TestList_SkipsNonAppStateDirs(t *testing.T) {
 	out := env.stdout.String()
 	if strings.Contains(out, "hermes") || !strings.Contains(out, "dv-pod/hoodi") || !strings.Contains(out, "Total: 1 ") {
 		t.Errorf("list output:\n%s", out)
+	}
+}
+
+// The plain-helm hint carries the app's values (run without them it
+// deploys the chart defaults) and says obol app then sees drift.
+func TestWarnSkippedChartLinks_HintKeepsValues(t *testing.T) {
+	var out bytes.Buffer
+
+	u := ui.NewForTest(&out, &out)
+	meta := &AppMeta{Release: "scratch-d", Namespace: "scratch-d", ChartPath: "/src/dv-pod"}
+
+	warnSkippedChartLinks(u, []string{"files/out"}, meta, "/cfg/applications/scratch/d/values.yaml")
+
+	got := out.String()
+	for _, want := range []string{
+		"obol helm upgrade --install scratch-d /src/dv-pod -n scratch-d --create-namespace -f /cfg/applications/scratch/d/values.yaml",
+		"changed outside it",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 }

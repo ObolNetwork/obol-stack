@@ -45,6 +45,10 @@ func TestUpgrade_BumpsVersionAndSyncs(t *testing.T) {
 	if env.helmfileRuns() != 1 {
 		t.Errorf("helmfile runs = %d, want 1", env.helmfileRuns())
 	}
+
+	if want := "New chart settings: obol helm show values <chart> --version 0.24.0"; !strings.Contains(env.stdout.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, env.stdout)
+	}
 }
 
 func TestUpgrade_DriftRestoresHelmfile(t *testing.T) {

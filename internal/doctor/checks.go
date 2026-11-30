@@ -590,6 +590,7 @@ var (
 	ollamaGOOS      = runtime.GOOS
 	ollamaDocker0IP = func() (string, error) { return defaults.BridgeInterfaceIP("docker0") }
 	ollamaHostHasIP = hostHasIP
+	ollamaGetenv    = os.Getenv
 )
 
 // hostHasIP reports whether ip is assigned to one of this host's interfaces.
@@ -659,7 +660,14 @@ func ollamaBind(ctx context.Context, e *Env, pulled string) (Result, bool) {
 
 	for _, a := range addrs {
 		if a == bridge {
-			return ok(fmt.Sprintf("running on the Docker bridge only (%s:11434), %s", bridge, pulled)), true
+			r := ok(fmt.Sprintf("running on the Docker bridge only (%s:11434), %s", bridge, pulled))
+			// obol finds the bridge by itself; the ollama CLI only with
+			// OLLAMA_HOST.
+			if ollamaGetenv("OLLAMA_HOST") == "" {
+				r.Hint = "the ollama CLI needs: export OLLAMA_HOST=" + bridge + ":11434 (add it to your shell profile)"
+			}
+
+			return r, true
 		}
 
 		if ip := net.ParseIP(a); ip == nil || !ip.IsLoopback() {

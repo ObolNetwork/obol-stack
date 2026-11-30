@@ -97,6 +97,30 @@ func TestRenderStatus_DataLineStates(t *testing.T) {
 			"Data       exec 96 GiB · cons 50 GiB (2h ago) · 1.2 TiB free",
 		},
 		{
+			"stale, refresh timed out (watch)",
+			network.StorageStatus{ExecutionBytes: 96 << 30, ConsensusBytes: 50 << 30, FreeBytes: free, MeasuredAt: &measured, Stale: true, RefreshFailed: "timed out"},
+			renderOptions{Watch: true},
+			"Data       exec 96 GiB · cons 50 GiB (2h ago, refresh timed out) · 1.2 TiB free",
+		},
+		{
+			"stale, refresh incomplete",
+			network.StorageStatus{ExecutionBytes: 96 << 30, ConsensusBytes: 50 << 30, FreeBytes: free, MeasuredAt: &measured, Stale: true, RefreshFailed: "incomplete"},
+			renderOptions{Watch: true},
+			"Data       exec 96 GiB · cons 50 GiB (2h ago, refresh incomplete) · 1.2 TiB free",
+		},
+		{
+			"unknown, timed out (watch)",
+			network.StorageStatus{FreeBytes: free, Partial: true, RefreshFailed: "timed out"},
+			renderOptions{Watch: true},
+			"Data       exec unknown · cons unknown (timed out) · 1.2 TiB free",
+		},
+		{
+			"unknown, measuring again (watch)",
+			network.StorageStatus{FreeBytes: free, Partial: true, Refreshing: true},
+			renderOptions{Watch: true},
+			"Data       exec unknown · cons unknown (measuring…) · 1.2 TiB free",
+		},
+		{
 			"unknown",
 			network.StorageStatus{FreeBytes: free, Partial: true},
 			renderOptions{},
@@ -135,14 +159,23 @@ func TestLiveFrame_RedrawsAndFallsBackWhenTooTall(t *testing.T) {
 		t.Fatalf("redraw = %q", got)
 	}
 
-	// Taller than the terminal: erase, stop drawing, print the final once.
+	// Taller than the terminal: erase, show one static line instead of a
+	// blank screen, stop drawing; the final frame replaces that line.
 	out.Reset()
 	lf.draw("1\n2\n3\n4\n5\n6\n")
 	lf.draw("1\n2\n")
+	lf.draw("1\n2\n3\n")
 	lf.finish("1\n2\n3\n4\n5\n6\n7\n")
 
-	if got := out.String(); got != "\x1b[3A\r\x1b[J1\n2\n3\n4\n5\n6\n7\n" {
-		t.Fatalf("overflow = %q", got)
+	want := "\x1b[3A\r\x1b[J" + overflowNotice + "\n" + "\x1b[1A\r\x1b[J1\n2\n3\n4\n5\n6\n7\n"
+	if got := out.String(); got != want {
+		t.Fatalf("overflow = %q\nwant      %q", got, want)
+	}
+
+	// The notice is gone from what remains on screen: only the final frame
+	// follows the last erase.
+	if got := out.String(); strings.Contains(got[strings.LastIndex(got, "\x1b[J"):], "Checking network status") {
+		t.Fatal("the notice survives the final frame")
 	}
 }
 
@@ -420,5 +453,48 @@ func TestNetworkStatus_RefreshSizesNeedsNoClusterAndUnlocks(t *testing.T) {
 
 	if _, ok := cache.TryLockRefresh(time.Now()); !ok {
 		t.Fatal("the refresh lock was left behind")
+	}
+}
+
+// A terminal too short for the frame: one static line while the size is
+// measured (not a blank screen), then the final frame replaces it.
+func TestLiveStatus_ShortTerminalShowsNotice(t *testing.T) {
+	p, d, release := liveFixture(t)
+
+	var out syncBuffer
+
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(out.String(), overflowNotice) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		close(release)
+	}()
+
+	_, interrupted := liveStatus(context.Background(), p, []network.Deployment{d}, network.StatusOptions{}, renderOptions{},
+		&out, func() int { return 120 }, func() int { return 4 }, nil)
+	if interrupted {
+		t.Fatal("interrupted")
+	}
+
+	got := out.String()
+	if strings.Count(got, overflowNotice) != 1 {
+		t.Fatalf("want the notice once, got:\n%q", got)
+	}
+
+	final := got[strings.LastIndex(got, "\x1b[J"):]
+	if strings.Contains(final, overflowNotice) || !strings.Contains(final, "exec 96 GiB · cons 50 GiB") {
+		t.Fatalf("final frame:\n%q", final)
+	}
+}
+
+// Pipes and other non-terminals never get the live frame (or its
+// overflow notice): they print the final report once.
+func TestCanDrawLive_NotOnNonTTY(t *testing.T) {
+	var out bytes.Buffer
+
+	if canDrawLive(ui.NewForTest(&out, &out)) {
+		t.Fatal("live drawing on a non-TTY")
 	}
 }

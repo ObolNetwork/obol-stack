@@ -689,3 +689,71 @@ func TestObolupOllamaUnitKind(t *testing.T) {
 		}
 	}
 }
+
+// TestObolupOllamaBareCallMissingStamp: install_ollama called bare (not in
+// a || context, so set -e applies) must survive an Ollama install without
+// obolup's stamp (installed from ollama.com). Service, sudo and network
+// steps are stubbed out.
+func TestObolupOllamaBareCallMissingStamp(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("install_ollama takes the Linux path only on Linux")
+	}
+
+	prefix := t.TempDir()
+	fakeOllamaInstall(t, prefix, "old") // no stamp in lib/ollama
+
+	script := `
+ollama_choose_bind() { OLLAMA_BIND=""; }
+ollama_gpu_report() { :; }
+ollama_version_of() { echo "$OLLAMA_VERSION"; }
+sudo_available() { return 1; }
+install_ollama
+echo "SURVIVED installed=[$(ollama_stamp_field version)] free=[$(ollama_free_mb /nonexistent-obolup-test)]"
+`
+
+	out, code := runObolup(t, script, nil, "OBOL_OLLAMA_PREFIX="+prefix)
+	if code != 0 || !strings.Contains(out, "SURVIVED installed=[]") {
+		t.Fatalf("exit %d, output:\n%s", code, out)
+	}
+
+	if !strings.Contains(out, "is up to date") {
+		t.Errorf("version not read from the binary:\n%s", out)
+	}
+}
+
+// TestObolupOllamaEnvReminder: with no terminal to ask, the OLLAMA_HOST
+// line isn't added to the profile, and the end-of-run summary repeats it
+// and says why; nothing is printed once the shell already has it.
+func TestObolupOllamaEnvReminder(t *testing.T) {
+	script := `
+OLLAMA_BIND=172.17.0.1
+ollama_configure_shell_env >/dev/null
+echo "--- summary"
+for _ in 1 2; do print_ollama_env_reminder; done # prints once (also called on main's failure paths)
+`
+
+	out, code := runObolup(t, script, nil, "SHELL=/bin/bash")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+
+	_, summary, ok := strings.Cut(out, "--- summary")
+	if !ok {
+		t.Fatalf("no summary marker:\n%s", out)
+	}
+
+	if n := strings.Count(summary, "a bare 'ollama' command"); n != 1 {
+		t.Errorf("reminder printed %d times:\n%s", n, summary)
+	}
+
+	for _, want := range []string{"a bare 'ollama' command", "export OLLAMA_HOST=172.17.0.1:11434", "could not ask (no terminal)", ".bashrc"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary missing %q:\n%s", want, summary)
+		}
+	}
+
+	out, _ = runObolup(t, script, nil, "SHELL=/bin/bash", "OLLAMA_HOST=172.17.0.1:11434")
+	if _, summary, _ := strings.Cut(out, "--- summary"); strings.Contains(summary, "OLLAMA_HOST") {
+		t.Errorf("reminder printed although OLLAMA_HOST is set:\n%s", summary)
+	}
+}

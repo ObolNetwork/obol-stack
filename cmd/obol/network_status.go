@@ -755,17 +755,25 @@ func dataLine(s *network.StorageStatus, o renderOptions) string {
 
 		line = fmt.Sprintf("exec %s · cons %s", size(s.ExecutionBytes), size(s.ConsensusBytes))
 
-		if s.Stale && s.MeasuredAt != nil {
+		switch {
+		case s.Stale && s.MeasuredAt != nil:
 			note := network.Ago(o.now.Sub(*s.MeasuredAt)) + " ago"
 
 			switch {
 			case s.Refreshing:
 				note += ", " + pendingLabel(o, "refreshing…")
+			case s.RefreshFailed != "":
+				note += ", refresh " + s.RefreshFailed // "timed out" / "incomplete"
 			case o.BackgroundRefresh:
 				note += ", refreshing in the background"
 			}
 
 			line += ui.Paint("dim", " ("+note+")")
+		case s.Refreshing:
+			// --watch, nothing complete yet: a longer measurement runs.
+			line += ui.Paint("dim", " ("+pendingLabel(o, "measuring…")+")")
+		case s.RefreshFailed == "timed out":
+			line += ui.Paint("dim", " (timed out)")
 		}
 	}
 
