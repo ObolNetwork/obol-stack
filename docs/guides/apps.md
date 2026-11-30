@@ -82,6 +82,8 @@ The chart name and version come from `Chart.yaml`, never from the directory or f
 
 **Every sync deploys whatever is at the path now.** `obol app list` and `obol app sync` show the version in `Chart.yaml` and where it lives, for example `dv-pod 0.24.0 (local: /home/me/helm-charts/charts/dv-pod)`. `obol app list -o json` reports `source: local`, `path` and `version`.
 
+**Your chart directory is never written to.** Helm builds a chart's `dependencies:` (`Chart.lock`, `charts/`) in the chart directory, so each sync of a chart directory first copies it into the app's own directory, `applications/<app>/<id>/.chart/<chart>/`, and deploys the copy. The copy is rebuilt from your directory on every sync and replaces the previous one. Dependencies with a relative `file://../x` repository are copied next to it, so they still resolve and a committed `Chart.lock` still matches. `helmfile.yaml` keeps your path in its `chart:` line, and that is still the line to edit. For the sync, obol writes `.helmfile.sync.yaml` next to it with `chart:` pointing at the copy, and removes it afterwards. The copy skips `.git` and any symlink that dangles or points outside the chart (Helm would follow it), and it is capped at 512 MiB. Sync names any skipped links in a notice. If your chart needs files behind such links, install it with plain Helm instead: `obol helm upgrade --install <release> <path> -n <namespace> --create-namespace`. A `.tgz` chart is deployed as it is, with no copy.
+
 **Upgrading after you change the chart.**
 
 ```bash
@@ -89,6 +91,8 @@ obol app upgrade dv-pod/hoodi-test      # Upgrading dv-pod/hoodi-test: chart dv-
 ```
 
 Without `--version`, upgrade re-reads the chart at its path and reports the deployed chart version (from helm) and the new `Chart.yaml` version. It then syncs with the usual drift check. `--version X` is accepted only when it matches: otherwise upgrade refuses with "the chart at <path> is 0.24.1, not X".
+
+If the `Chart.yaml` version is lower than the deployed one, upgrade prints a one-line note that this is a downgrade, then goes ahead.
 
 **If the path is gone**, `sync` and `upgrade` fail and name the missing path. The `obol stack up` replay warns and skips the app. To fix it, restore the chart at that path, or point the app at another copy by editing the `chart:` line in its `helmfile.yaml`, then run `obol app sync`. That keeps values.yaml, the release, the namespace and the sync record. Don't use `install --force` for this: it rebuilds values.yaml from the chart example and your flags, so your overrides (an operator address, a config hash) would be lost.
 
@@ -136,6 +140,8 @@ obol app upgrade dv-pod/hoodi --version 0.24.0
 1. Checks that the repo has that chart version.
 2. Sets `version:` in the app's `helmfile.yaml`, keeping its comments.
 3. Runs `obol app sync` with the usual drift check. If the sync is refused because the release was changed outside obol app, `helmfile.yaml` goes back to the old version; `--force` overrides the check.
+
+A `--version` lower than the deployed chart version gets a one-line downgrade note; the upgrade still goes ahead.
 
 values.yaml is not changed. Read the new version's notes and its `values-examples/obol-stack.yaml` (if it ships one) for new settings, and add them to values.yaml yourself.
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
+	"github.com/ObolNetwork/obol-stack/internal/tools"
 	"github.com/ObolNetwork/obol-stack/internal/ui"
 	"gopkg.in/yaml.v3"
 )
@@ -74,6 +75,13 @@ func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOption
 		}
 
 		u.Infof("Upgrading %s: chart %s %s → %s", identifier, meta.ChartName, previous, opts.Version)
+
+		deployed := previous
+		if live, err := liveRelease(cfg, meta.Namespace, meta.Release); err == nil && live != nil && live.ChartVersion != "" {
+			deployed = live.ChartVersion
+		}
+
+		printDowngradeNote(u, deployed, opts.Version)
 	}
 
 	if meta.ValuesMode == ValuesModeFullDefaults {
@@ -131,6 +139,7 @@ func upgradeLocal(cfg *config.Config, u *ui.UI, identifier string, meta *AppMeta
 		u.Infof("%s already runs chart %s %s; syncing the chart at %s (its templates may still have changed)", identifier, lc.Name, lc.Version, lc.Path)
 	default:
 		u.Infof("Upgrading %s: chart %s %s → %s (local: %s)", identifier, lc.Name, deployed, lc.Version, lc.Path)
+		printDowngradeNote(u, deployed, lc.Version)
 	}
 
 	if err := SyncWithOptions(cfg, u, identifier, SyncOptions{Force: opts.Force}); err != nil {
@@ -141,6 +150,26 @@ func upgradeLocal(cfg *config.Config, u *ui.UI, identifier string, meta *AppMeta
 		"obol helm show values "+lc.Path, stackExampleValuesPath)
 
 	return nil
+}
+
+// printDowngradeNote prints one line when target is an older chart version
+// than deployed.
+func printDowngradeNote(u *ui.UI, deployed, target string) {
+	if isDowngrade(deployed, target) {
+		u.Printf("  Note: chart %s is older than the deployed %s, so this is a downgrade (values.yaml is kept as it is)", target, deployed)
+	}
+}
+
+// isDowngrade reports whether target is a lower SemVer than deployed
+// (major.minor.patch; pre-release tags are ignored). Empty or unparseable
+// versions are never a downgrade: tools.CompareVersions sorts those lowest.
+func isDowngrade(deployed, target string) bool {
+	if deployed == "" || target == "" ||
+		tools.CompareVersions(deployed, "0.0.0") < 0 || tools.CompareVersions(target, "0.0.0") < 0 {
+		return false
+	}
+
+	return tools.CompareVersions(target, deployed) < 0
 }
 
 // setHelmfileVersion sets releases[0].version on a yaml node tree and

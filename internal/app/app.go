@@ -510,6 +510,8 @@ func SyncWithOptions(cfg *config.Config, u *ui.UI, deploymentIdentifier string, 
 
 	// A local chart is deployed from its path: it must still be there, and
 	// its Chart.yaml name (not the directory name) is what gets recorded.
+	var local *localChart
+
 	if meta.Local() {
 		lc, err := loadLocalChart(meta.ChartPath)
 		if err != nil {
@@ -517,6 +519,7 @@ func SyncWithOptions(cfg *config.Config, u *ui.UI, deploymentIdentifier string, 
 		}
 
 		meta.ChartName = lc.Name
+		local = lc
 
 		u.Detail("Chart", localChartLabel(lc))
 	}
@@ -548,16 +551,47 @@ func SyncWithOptions(cfg *config.Config, u *ui.UI, deploymentIdentifier string, 
 			formatPaths(paths))
 	}
 
-	syncArgs := append([]string{"-f", helmfilePath, "sync"}, helmcmd.SyncFlagsForVersion(cfg.ToolPath("helm"))...)
+	// A local chart directory is deployed from a copy (helmfile builds
+	// dependencies in the chart directory, which must not be the operator's
+	// source tree), through a generated helmfile that points at it;
+	// helmfile.yaml keeps the source path. See stageLocalChart.
+	syncHelmfile := helmfilePath
+
+	if local != nil && !local.Archive {
+		chartCopy, skipped, err := stageLocalChart(deploymentDir, meta.ChartPath, local)
+		if err != nil {
+			return fmt.Errorf("copy local chart %s: %w", meta.ChartPath, err)
+		}
+
+		warnSkippedChartLinks(u, skipped, meta)
+
+		if syncHelmfile, err = writeSyncHelmfile(deploymentDir, chartCopy); err != nil {
+			return fmt.Errorf("prepare helmfile for the local chart copy: %w", err)
+		}
+
+		defer os.Remove(syncHelmfile)
+	}
+
+	// From here the sync runs to the end even if our stdout is a pipe that
+	// closed (`| head`): dying mid-way would skip the sync record and the
+	// rollout fix-up.
+	defer ui.SurviveBrokenPipe()()
+
+	syncArgs := append([]string{"-f", syncHelmfile, "sync"}, helmcmd.SyncFlagsForVersion(cfg.ToolPath("helm"))...)
 	cmd := helmcmd.Helmfile(helmfileBinary, cfg.ToolPath("helm"), syncArgs...)
 	cmd.Dir = deploymentDir
 	cmd.Env = append(os.Environ(), "KUBECONFIG="+stackKubeconfig(cfg))
 
-	syncErr := u.Exec(ui.ExecConfig{Name: "Running helmfile sync", Cmd: cmd})
-
-	// Record the revision this sync produced, even after a failed sync
-	// (a failed upgrade still adds a revision, and it was ours).
-	recordSync(cfg, u, deploymentDir, meta)
+	// Record the revision this sync produced, even after a failed sync (a
+	// failed upgrade still adds a revision, and it was ours), as soon as
+	// helmfile exits and before anything else is printed: a CLI that dies
+	// afterwards (Ctrl-C, a closed pipe) must not leave a stale record that
+	// the next sync reads as a change made outside obol app.
+	syncErr := u.Exec(ui.ExecConfig{
+		Name:     "Running helmfile sync",
+		Cmd:      cmd,
+		AfterRun: func(error) { recordSync(cfg, u, deploymentDir, meta) },
+	})
 
 	if syncErr != nil {
 		return fmt.Errorf("helmfile sync failed: %w", syncErr)
@@ -669,6 +703,31 @@ func recordSync(cfg *config.Config, u *ui.UI, dir string, meta *AppMeta) {
 	}
 }
 
+// warnSkippedChartLinks says which symlinks the local chart copy left out
+// (dangling, or pointing outside the chart). helm would follow them, so a
+// chart that depends on such a link deploys without that file here; plain
+// helm installs it straight from the source tree instead.
+func warnSkippedChartLinks(u *ui.UI, skipped []string, meta *AppMeta) {
+	if len(skipped) == 0 {
+		return
+	}
+
+	const show = 5
+
+	list := skipped
+	more := ""
+
+	if len(list) > show {
+		more = fmt.Sprintf(" (and %d more)", len(list)-show)
+		list = list[:show]
+	}
+
+	u.Warnf("The chart copy skipped %d symlink(s) that dangle or point outside the chart: %s%s.\n"+
+		"  obol app builds charts from a copy so your source tree is never written to, and doesn't follow links out of it.\n"+
+		"  If the chart needs those files, install it with plain helm instead: obol helm upgrade --install %s %s -n %s --create-namespace",
+		len(skipped), strings.Join(list, ", "), more, meta.Release, meta.ChartPath, meta.Namespace)
+}
+
 // unstickWait is how long a sync lets the StatefulSet controller roll pods
 // parked in Init before replacing them (0 = the rollout package default).
 // Tests shorten it.
@@ -764,28 +823,22 @@ func listEntry(dir, appName, id string) AppListEntry {
 func List(cfg *config.Config, u *ui.UI, opts ListOptions) error {
 	appsDir := filepath.Join(cfg.ConfigDir, "applications")
 
+	// Same set as ListInstanceIDs: directories without values.yaml under
+	// applications/ (hermes/<id>) belong to other subsystems.
+	ids, err := ListInstanceIDs(cfg)
+	if err != nil {
+		return err
+	}
+
 	var entries []AppListEntry
 
-	if apps, err := os.ReadDir(appsDir); err == nil {
-		for _, appDir := range apps {
-			if !appDir.IsDir() {
-				continue
-			}
-
-			deployments, err := os.ReadDir(filepath.Join(appsDir, appDir.Name()))
-			if err != nil {
-				continue
-			}
-
-			for _, deployment := range deployments {
-				if deployment.IsDir() {
-					dir := filepath.Join(appsDir, appDir.Name(), deployment.Name())
-					entries = append(entries, listEntry(dir, appDir.Name(), deployment.Name()))
-				}
-			}
+	for _, identifier := range ids {
+		appName, id, err := parseDeploymentIdentifier(identifier)
+		if err != nil {
+			continue
 		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("failed to read applications directory: %w", err)
+
+		entries = append(entries, listEntry(deploymentDirFor(cfg, appName, id), appName, id))
 	}
 
 	if u.IsJSON() {
