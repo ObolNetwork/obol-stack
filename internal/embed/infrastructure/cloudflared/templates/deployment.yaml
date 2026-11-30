@@ -71,6 +71,10 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        # cloudflared's image runs as distroless nonroot; pin it numerically so
+        # runAsNonRoot is verifiable whatever USER form the image uses.
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -98,8 +102,6 @@ spec:
             - "$(TUNNEL_ID)"
             {{- else if $useRemote }}
             - run
-            - --token
-            - "$(TUNNEL_TOKEN)"
             {{- else }}
             - --url
             - {{ .Values.quickTunnel.url | quote }}

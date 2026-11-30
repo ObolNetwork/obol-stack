@@ -18,6 +18,7 @@ import (
 	"github.com/ObolNetwork/obol-stack/internal/agentruntime"
 	"github.com/ObolNetwork/obol-stack/internal/agentskills"
 	"github.com/ObolNetwork/obol-stack/internal/config"
+	stackdefaults "github.com/ObolNetwork/obol-stack/internal/defaults"
 	"github.com/ObolNetwork/obol-stack/internal/dns"
 	"github.com/ObolNetwork/obol-stack/internal/fsutil"
 	"github.com/ObolNetwork/obol-stack/internal/helmcmd"
@@ -1702,12 +1703,7 @@ func refreshHelmRepos(cfg *config.Config) error {
 }
 
 func litellmMasterKey(cfg *config.Config) string {
-	stackIDPath := filepath.Join(cfg.ConfigDir, ".stack-id")
-	data, err := os.ReadFile(stackIDPath)
-	if err != nil {
-		return "sk-obol-default"
-	}
-	return "sk-obol-" + strings.TrimSpace(string(data))
+	return stackdefaults.LiteLLMMasterKey(cfg, "")
 }
 
 // rankModels delegates to model.Rank, which preserves configured LiteLLM model

@@ -2,6 +2,9 @@ package defaults
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
 	"github.com/ObolNetwork/obol-stack/internal/embed"
+	"github.com/ObolNetwork/obol-stack/internal/fsutil"
 	"github.com/ObolNetwork/obol-stack/internal/images"
 )
 
@@ -22,9 +26,10 @@ const (
 	backendK3d = "k3d"
 	backendK3s = "k3s"
 
-	stackIDFile      = ".stack-id"
-	stackBackendFile = ".stack-backend"
-	stampFile        = ".obol-defaults-stamp"
+	stackIDFile          = ".stack-id"
+	stackBackendFile     = ".stack-backend"
+	litellmMasterKeyFile = ".litellm-master-key"
+	stampFile            = ".obol-defaults-stamp"
 	// devImageTagFile records the tag the dev-mode manifest rewrite stamped
 	// the locally-built images with. internal/stack reads it at build time so
 	// the image it builds/imports matches what the rendered manifests pin —
@@ -92,6 +97,80 @@ func RefreshInfrastructureIfChanged(cfg *config.Config, backendName, stackID str
 	return res.Refreshed, err
 }
 
+// EnsureLiteLLMMasterKey returns the stack's random 256-bit LiteLLM master key,
+// generating and persisting it (0600) in cfg.ConfigDir/.litellm-master-key on
+// first init so the master key cannot be predicted from the 2-word petname
+// cluster ID exposed on Kubernetes node labels and metrics.
+func EnsureLiteLLMMasterKey(cfg *config.Config) (string, error) {
+	return EnsureLiteLLMMasterKeyFor(cfg, "", false)
+}
+
+// EnsureLiteLLMMasterKeyFor is EnsureLiteLLMMasterKey, except that with
+// adoptLegacy it records the pre-v0.19 "sk-obol-<stackID>" key instead of a
+// random one: for re-initialising a stack whose cluster (and its
+// litellm-secrets) is kept.
+func EnsureLiteLLMMasterKeyFor(cfg *config.Config, stackID string, adoptLegacy bool) (string, error) {
+	path := filepath.Join(cfg.ConfigDir, litellmMasterKeyFile)
+	if data, err := os.ReadFile(path); err == nil {
+		if key := strings.TrimSpace(string(data)); key != "" {
+			return key, nil
+		}
+	}
+	var key string
+	if adoptLegacy && stackID != "" {
+		key = "sk-obol-" + stackID
+	} else {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("generate LiteLLM master key: %w", err)
+		}
+		key = "sk-obol-" + hex.EncodeToString(buf)
+	}
+	if err := fsutil.WriteSecret(path, []byte(key+"\n")); err != nil {
+		return "", fmt.Errorf("write LiteLLM master key: %w", err)
+	}
+	return key, nil
+}
+
+// SetLiteLLMMasterKey records key as the stack's LiteLLM master key, for when
+// the in-cluster litellm-secrets is restored from an archive. Reports whether
+// the recorded key changed.
+func SetLiteLLMMasterKey(cfg *config.Config, key string) (bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false, errors.New("empty LiteLLM master key")
+	}
+	path := filepath.Join(cfg.ConfigDir, litellmMasterKeyFile)
+	if data, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(data)) == key {
+		return false, nil
+	}
+	if err := fsutil.WriteSecret(path, []byte(key+"\n")); err != nil {
+		return false, fmt.Errorf("write LiteLLM master key: %w", err)
+	}
+	return true, nil
+}
+
+// LiteLLMMasterKey resolves the LiteLLM master key for cfg: prefers the
+// persisted random .litellm-master-key written by stack init, falling back to
+// legacy "sk-obol-<stackID>" so pre-v0.19 clusters upgraded in place without
+// re-init keep working seamlessly.
+func LiteLLMMasterKey(cfg *config.Config, fallbackStackID string) string {
+	if cfg != nil && cfg.ConfigDir != "" {
+		if data, err := os.ReadFile(filepath.Join(cfg.ConfigDir, litellmMasterKeyFile)); err == nil {
+			if key := strings.TrimSpace(string(data)); key != "" {
+				return key
+			}
+		}
+		if fallbackStackID == "" {
+			fallbackStackID = StackID(cfg)
+		}
+	}
+	if fallbackStackID == "" {
+		return "sk-obol-default"
+	}
+	return "sk-obol-" + fallbackStackID
+}
+
 // renderInfrastructure writes the embedded infrastructure defaults for the
 // current stack into defaultsDir, with placeholders and image refs resolved.
 func renderInfrastructure(cfg *config.Config, defaultsDir, backendName, stackID string) error {
@@ -99,6 +178,9 @@ func renderInfrastructure(cfg *config.Config, defaultsDir, backendName, stackID 
 	if err != nil {
 		return err
 	}
+	// The master key is resolved here only (needs cfg for .litellm-master-key);
+	// InfrastructureReplacements deliberately has no stack-ID fallback for it.
+	replacements["{{LITELLM_MASTER_KEY}}"] = LiteLLMMasterKey(cfg, stackID)
 
 	if err := embed.CopyDefaults(defaultsDir, replacements); err != nil {
 		return err
@@ -211,7 +293,7 @@ func StackID(cfg *config.Config) string {
 	return strings.TrimSpace(string(data))
 }
 
-func infrastructureStamp(backendName, stackID string) (string, error) {
+func infrastructureStamp(cfg *config.Config, backendName, stackID string) (string, error) {
 	digest, err := embed.InfrastructureDigest()
 	if err != nil {
 		return "", err
@@ -225,8 +307,13 @@ func infrastructureStamp(backendName, stackID string) (string, error) {
 		identity = "dev:" + DevImageTag()
 	}
 
-	return fmt.Sprintf("digest=%s\nbackend=%s\nstackID=%s\nimage=%s\n",
-		digest, backendName, stackID, identity), nil
+	// mkey= re-renders when the LiteLLM master key changes (e.g. restored by
+	// obol stack import), so litellm-secrets never lags the key file. Only a
+	// truncated hash is stored.
+	sum := sha256.Sum256([]byte(LiteLLMMasterKey(cfg, stackID)))
+
+	return fmt.Sprintf("digest=%s\nbackend=%s\nstackID=%s\nimage=%s\nmkey=%s\n",
+		digest, backendName, stackID, identity, hex.EncodeToString(sum[:8])), nil
 }
 
 // OllamaHostForBackend returns the hostname/IP that reaches the host Ollama

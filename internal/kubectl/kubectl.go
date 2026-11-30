@@ -292,6 +292,28 @@ func RunSilent(binary, kubeconfig string, args ...string) error {
 	return nil
 }
 
+// RunSilentStdin executes kubectl with stdin bytes without inheriting stdout,
+// keeping sensitive payloads (such as Secret merge patches via
+// --patch-file=/dev/stdin) out of process argv (/proc/<pid>/cmdline).
+func RunSilentStdin(binary, kubeconfig string, stdin []byte, args ...string) error {
+	cmd := exec.Command(binary, args...)
+	cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfig)
+	cmd.Stdin = bytes.NewReader(stdin)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return wrapClusterDown(fmt.Errorf("%w: %s", err, errMsg), errMsg)
+		}
+
+		return wrapClusterDown(err, "")
+	}
+
+	return nil
+}
+
 // Output executes kubectl and returns the captured stdout. Stderr is
 // captured and included in the returned error on failure.
 func Output(binary, kubeconfig string, args ...string) (string, error) {

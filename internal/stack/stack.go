@@ -136,6 +136,10 @@ func Init(cfg *config.Config, u *ui.UI, force bool, backendName string, skipConf
 		return err
 	}
 
+	if _, err := stackdefaults.EnsureLiteLLMMasterKey(cfg); err != nil {
+		return err
+	}
+
 	// Copy embedded defaults (helmfile + charts for infrastructure). On
 	// --force this overwrites the whole tree; hand-edited files are backed
 	// up first and listed.

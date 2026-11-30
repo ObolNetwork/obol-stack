@@ -100,14 +100,13 @@ rules:
   # keystores (remote-signer-keystore / -password). Wallet keys are only ever
   # served via the in-namespace remote-signer REST API, never read through the
   # k8s secrets API by any agent flow, so this allow-list breaks nothing.
-  # get/patch are name-restricted to the secrets the agent/factory legitimately
-  # touches; create stays open (it cannot read or overwrite an existing wallet).
+  # get/patch are name-restricted to the child-agent secrets the factory
+  # legitimately touches (never litellm-secrets, hermes-api-server, or wallet
+  # keystores); create stays open (admission policy restricts it to agent-*).
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "patch"]
     resourceNames:
-      - litellm-secrets
-      - hermes-api-server
       - hermes-profile-seed
       - hermes-env
   - apiGroups: [""]

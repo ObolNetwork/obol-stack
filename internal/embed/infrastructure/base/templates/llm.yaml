@@ -187,7 +187,7 @@ metadata:
   namespace: llm
 type: Opaque
 stringData:
-  LITELLM_MASTER_KEY: "sk-obol-{{CLUSTER_ID}}"
+  LITELLM_MASTER_KEY: "{{LITELLM_MASTER_KEY}}"
 
 ---
 # x402-buyer maintains consumed-nonce state in /state/consumed.json.
