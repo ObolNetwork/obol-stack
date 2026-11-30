@@ -14,6 +14,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -60,6 +62,9 @@ type Server struct {
 	hmacSecret string
 	// now is swappable for tests.
 	now func() time.Time
+	// allowPrivateWebhooks is enabled only in unit tests that point callbackUrl
+	// at a loopback httptest.Server.
+	allowPrivateWebhooks bool
 }
 
 // HeaderBrokerSig carries the verifier's HMAC over the contract headers, so
@@ -190,7 +195,13 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Content-Type"), "json") {
 		var sb submitBody
 		if json.Unmarshal(body, &sb) == nil {
-			callback = sb.CallbackURL
+			callback = strings.TrimSpace(sb.CallbackURL)
+		}
+	}
+	if callback != "" {
+		if err := s.validateCallbackURL(callback); err != nil {
+			http.Error(w, "invalid callbackUrl: "+err.Error(), http.StatusBadRequest)
+			return
 		}
 	}
 
@@ -281,9 +292,102 @@ func (s *Server) run(id, upstreamAuth string) {
 	s.fireWebhook(job)
 }
 
+// isForbiddenWebhookAddr blocks loopback, RFC1918, CGNAT/Tailscale, link-local
+// (cloud IMDS 169.254.169.254), multicast, and unspecified addresses so
+// buyer-supplied callbackUrls can never SSRF cluster or host services.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isForbiddenWebhookAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func (s *Server) validateCallbackURL(raw string) error {
+	if len(raw) > 2048 {
+		return errors.New("exceeds 2048 characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("malformed URL")
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return errors.New("scheme must be https or http")
+	}
+	if u.User != nil {
+		return errors.New("credentials in URL are not allowed")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return errors.New("missing hostname")
+	}
+	if s.allowPrivateWebhooks {
+		return nil
+	}
+	if host == "localhost" || host == "obol.stack" ||
+		strings.HasSuffix(host, ".obol.stack") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".svc") ||
+		strings.HasSuffix(host, ".cluster.local") {
+		return errors.New("internal or local hostnames are not allowed")
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isForbiddenWebhookAddr(addr) {
+			return errors.New("non-public IP literal is not allowed")
+		}
+	}
+	return nil
+}
+
+func (s *Server) webhookHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if s.allowPrivateWebhooks {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if isForbiddenWebhookAddr(ip) {
+					return nil, fmt.Errorf("webhook resolved to non-public IP %s", ip)
+				}
+			}
+			if len(ips) == 0 {
+				return nil, errors.New("webhook hostname resolved to no addresses")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // fireWebhook POSTs the completion notice with bounded retries.
 func (s *Server) fireWebhook(job *Job) {
 	if job.CallbackURL == "" {
+		return
+	}
+	if err := s.validateCallbackURL(job.CallbackURL); err != nil {
+		log.Printf("job-broker: refusing unsafe webhook %q for job %s: %v", job.CallbackURL, job.ID, err)
 		return
 	}
 	fresh, err := s.store.Get(job.ID)
@@ -296,10 +400,11 @@ func (s *Server) fireWebhook(job *Job) {
 		"statusUrl": "/jobs/" + fresh.ID,
 		"resultUrl": "/jobs/" + fresh.ID + "/result",
 	})
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := s.webhookHTTPClient()
 	for attempt := 0; attempt < 3; attempt++ {
 		resp, err := client.Post(job.CallbackURL, "application/json", bytes.NewReader(payload))
 		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 			if resp.StatusCode < 400 {
 				return

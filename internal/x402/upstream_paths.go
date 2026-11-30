@@ -50,6 +50,32 @@ func upstreamPathsForOffer(offer *monetizeapi.ServiceOffer) []string {
 	return nil
 }
 
+// isCleanRequestPath rejects ambiguous or traversal-bearing request paths
+// across ALL offer types (including generic type=http offers with no
+// UpstreamPaths allowlist) so /services/foo/free/../paid/secret or matrix
+// segments (/..;/) can never trick route matching or ForwardAuth.
+func isCleanRequestPath(escapedPath string) bool {
+	if escapedPath == "" || !strings.HasPrefix(escapedPath, "/") || strings.HasPrefix(escapedPath, "//") {
+		return false
+	}
+	if strings.Contains(escapedPath, `\`) || strings.Contains(escapedPath, "//") {
+		return false
+	}
+	lower := strings.ToLower(escapedPath)
+	for _, bad := range []string{"%2e", "%2f", "%5c", "%00"} {
+		if strings.Contains(lower, bad) {
+			return false
+		}
+	}
+	for seg := range strings.SplitSeq(escapedPath, "/") {
+		base, _, _ := strings.Cut(seg, ";")
+		if seg == "." || seg == ".." || base == "." || base == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // upstreamPathAllowed reports whether a request (method + escapedPath) may
 // reach the rule's upstream. Matching is exact on the path the upstream will
 // route: percent-encoding, backslashes, dot segments and repeated slashes

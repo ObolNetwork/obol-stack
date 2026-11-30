@@ -3705,6 +3705,7 @@ func runInferenceGateway(u *ui.UI, d *inference.Deployment, chain x402verifier.C
 	gw, err := inference.NewGateway(inference.GatewayConfig{
 		ListenAddr:      d.ListenAddr,
 		UpstreamURL:     d.UpstreamURL,
+		ModelName:       d.ModelName,
 		WalletAddress:   d.WalletAddress,
 		PricePerRequest: d.PricePerRequest,
 		AssetSymbol:     d.AssetSymbol,

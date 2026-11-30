@@ -27,6 +27,35 @@ func matchRoute(routes []RouteRule, uri string) *RouteRule {
 	return nil
 }
 
+// matchRouteMethod finds the first RouteRule whose pattern AND HTTP method
+// constraint match the request. An empty method matches only rules without an
+// explicit Methods filter.
+func matchRouteMethod(routes []RouteRule, method, uri string) *RouteRule {
+	for i := range routes {
+		if matchPattern(routes[i].Pattern, uri) && ruleMatchesMethod(&routes[i], method) {
+			return &routes[i]
+		}
+	}
+	return nil
+}
+
+func ruleMatchesMethod(rule *RouteRule, method string) bool {
+	if len(rule.Methods) == 0 {
+		return true
+	}
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		return false
+	}
+	for _, allowed := range rule.Methods {
+		a := strings.ToUpper(strings.TrimSpace(allowed))
+		if a == m || (m == "HEAD" && a == "GET") {
+			return true
+		}
+	}
+	return false
+}
+
 // matchPattern tests whether uri matches the given pattern.
 func matchPattern(pattern, uri string) bool {
 	// Exact match — no wildcards at all.
@@ -85,6 +114,11 @@ func sortRoutesBySpecificity(routes []RouteRule) {
 		}
 		if routes[i].Pattern != routes[j].Pattern {
 			return routes[i].Pattern < routes[j].Pattern
+		}
+		// Method-scoped rules precede method-wildcard catch-alls on the same path.
+		mi, mj := len(routes[i].Methods) > 0, len(routes[j].Methods) > 0
+		if mi != mj {
+			return mi
 		}
 		if routes[i].OfferNamespace != routes[j].OfferNamespace {
 			return routes[i].OfferNamespace < routes[j].OfferNamespace

@@ -205,11 +205,23 @@ func (v *Verifier) HandleVerify(w http.ResponseWriter, r *http.Request) {
 	// Match on the path alone: Traefik forwards the full request URI, and
 	// "/rpc?method=x" must hit the "/rpc" rule, not free-pass around it.
 	uri = stripQueryFragment(uri)
+	if !isCleanRequestPath(uri) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 
 	cfg := v.config.Load()
+	fwdMethod := r.Header.Get("X-Forwarded-Method")
+	if fwdMethod == "" {
+		fwdMethod = r.Method
+	}
 
-	rule := matchRoute(cfg.Routes, uri)
+	rule := matchRouteMethod(cfg.Routes, fwdMethod, uri)
 	if rule == nil {
+		if matchRoute(cfg.Routes, uri) != nil {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		// Check if this URI is under a tracked paid prefix. If yes,
 		// the route was supposed to match but didn't — fail closed
 		// rather than silently make it free (Traefik ForwardAuth 200
@@ -387,8 +399,19 @@ func (v *Verifier) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rule := matchRoute(cfg.Routes, r.URL.Path)
+	if !isCleanRequestPath(r.URL.EscapedPath()) {
+		writeErrorResponse(w, r, http.StatusNotFound, "No service here",
+			"This path is not part of any published service. The operator's catalog lists every live endpoint.")
+		return
+	}
+
+	rule := matchRouteMethod(cfg.Routes, r.Method, r.URL.Path)
 	if rule == nil {
+		if matchRoute(cfg.Routes, r.URL.Path) != nil {
+			writeErrorResponse(w, r, http.StatusMethodNotAllowed, "Method not allowed",
+				"This HTTP method is not enabled on this route.")
+			return
+		}
 		writeErrorResponse(w, r, http.StatusNotFound, "No service here",
 			"This path is not part of any published service. The operator's catalog lists every live endpoint.")
 		return
@@ -416,9 +439,15 @@ func (v *Verifier) HandleProxy(w http.ResponseWriter, r *http.Request) {
 			writeBodyPolicyError(w, r, err)
 			return
 		}
-	} else if err := applyBodyPolicy(rule, r); err != nil {
-		writeBodyPolicyError(w, r, err)
-		return
+	} else {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		err := applyBodyPolicy(rule, r)
+		_ = rc.SetReadDeadline(time.Time{})
+		if err != nil {
+			writeBodyPolicyError(w, r, err)
+			return
+		}
 	}
 	// Carry the matched rule so 402 resource.URL builders can map the
 	// Traefik-rewritten internal path back to the public dedicated-origin path.
@@ -935,6 +964,7 @@ func buildUpstreamProxy(rule *RouteRule) (http.Handler, error) {
 			strippedPath := stripRoutePrefix(rule.StripPrefix, pr.In.URL.Path)
 			strippedPath = normalizeChatCompletionsPath(rule.OfferType, pr.In.Method, strippedPath)
 			pr.Out.URL.Path = singleJoiningSlash(target.Path, strippedPath)
+			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = target.Host
 			// The verifier is the browser-facing boundary ONLY on routes it

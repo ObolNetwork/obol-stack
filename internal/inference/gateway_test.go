@@ -569,3 +569,59 @@ func TestGateway_SettledPaymentNotReusable(t *testing.T) {
 		t.Fatalf("settle calls = %d, want 1", got)
 	}
 }
+
+func TestGateway_PinsModelAndStripsMultiplierFields(t *testing.T) {
+	fac := newMockFacilitator(t, mockFacilitatorOpts{})
+	var seenBody map[string]any
+	var seenQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQuery = r.URL.RawQuery
+		_ = json.NewDecoder(r.Body).Decode(&seenBody)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+
+	gw, err := NewGateway(GatewayConfig{
+		UpstreamURL:     upstream.URL,
+		ModelName:       "qwen3.5:4b",
+		WalletAddress:   "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+		PricePerRequest: "0.001",
+		Chain:           x402pkg.ChainBaseSepolia,
+		FacilitatorURL:  fac.URL,
+		VerifyOnly:      true,
+	})
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	h, err := gw.buildHandler(upstream.URL)
+	if err != nil {
+		t.Fatalf("buildHandler: %v", err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions?model=giant-70b",
+		strings.NewReader(`{"model":"giant-70b","messages":[{"role":"user","content":"hi"}],"n":64,"best_of":16,"extra_body":{"model":"giant-70b"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Payment", testPaymentHeader(t))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if seenBody["model"] != "qwen3.5:4b" {
+		t.Fatalf("upstream model = %v, want pinned qwen3.5:4b", seenBody["model"])
+	}
+	for _, forbidden := range []string{"n", "best_of", "extra_body"} {
+		if _, exists := seenBody[forbidden]; exists {
+			t.Errorf("upstream saw forbidden field %q: %v", forbidden, seenBody)
+		}
+	}
+	if seenQuery != "" {
+		t.Errorf("upstream saw query string %q, want empty", seenQuery)
+	}
+}

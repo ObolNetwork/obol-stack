@@ -78,6 +78,22 @@ metadata:
 data: {}
 
 ---
+{{- $liveX402Secrets := lookup "v1" "Secret" "x402" "x402-secrets" }}
+{{- $liveX402Data := dict }}
+{{- if $liveX402Secrets }}
+{{- $liveX402Data = $liveX402Secrets.data | default dict }}
+{{- end }}
+{{- $walletAddr := "" }}
+{{- if hasKey $liveX402Data "WALLET_ADDRESS" }}
+{{- $walletAddr = get $liveX402Data "WALLET_ADDRESS" | b64dec }}
+{{- end }}
+{{- $brokerHMAC := "" }}
+{{- if hasKey $liveX402Data "JOB_BROKER_HMAC_SECRET" }}
+{{- $brokerHMAC = get $liveX402Data "JOB_BROKER_HMAC_SECRET" | b64dec }}
+{{- end }}
+{{- if not $brokerHMAC }}
+{{- $brokerHMAC = randAlphaNum 64 }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -85,11 +101,11 @@ metadata:
   namespace: x402
 type: Opaque
 stringData:
-  WALLET_ADDRESS: ""
-  # Shared secret for the verifier→broker HMAC (F1 defense in depth over the
-  # NetworkPolicy). Empty = disabled on both sides; set the same non-empty
-  # value to require a valid X-Obol-Broker-Sig on every async submit.
-  JOB_BROKER_HMAC_SECRET: ""
+  WALLET_ADDRESS: {{ $walletAddr | quote }}
+  # Shared secret for the verifier→broker HMAC (defense in depth over the
+  # NetworkPolicy). Minted automatically on first apply and preserved across
+  # helmfile syncs via lookup so X-Obol-Broker-Sig is enforced by default.
+  JOB_BROKER_HMAC_SECRET: {{ $brokerHMAC | quote }}
 
 ---
 apiVersion: v1
@@ -292,6 +308,8 @@ spec:
     metadata:
       labels:
         app: x402-verifier
+      annotations:
+        secret.reloader.stakater.com/reload: "x402-secrets"
     spec:
       serviceAccountName: x402-verifier
       # PSS Restricted: pod-level identity.
@@ -542,6 +560,8 @@ spec:
     metadata:
       labels:
         app: job-broker
+      annotations:
+        secret.reloader.stakater.com/reload: "x402-secrets"
     spec:
       automountServiceAccountToken: false
       securityContext:

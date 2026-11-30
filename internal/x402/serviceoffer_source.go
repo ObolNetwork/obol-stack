@@ -161,6 +161,7 @@ func routeRulesFromOffer(offer *monetizeapi.ServiceOffer, upstreamAuth string) (
 	for _, rt := range specRoutes {
 		rule := base
 		rule.Pattern = joinRoutePattern(offer.EffectivePath(), rt.Path)
+		rule.Methods = append([]string(nil), rt.Methods...)
 		rule.Gate = rt.EffectiveGate()
 		rule.FreeQuota = rt.FreeQuota
 		if rt.Summary != "" {
