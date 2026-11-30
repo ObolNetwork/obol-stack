@@ -338,7 +338,17 @@ For each ethereum deployment this prints pod state, the execution client's
 `/eth/v1/node/syncing` (head slot, sync distance, optimistic, `el_offline`) /
 peers / version, and a one-line verdict such as
 `synced`, `syncing` (with a percentage or distance), `el_offline` or
-`unreachable`. The node APIs are reached through short-lived port-forwards;
+`unreachable`. It also shows the node's data size and the free disk space.
+
+In a terminal the report appears straight away and fills in as each check
+answers; the data size can take a few seconds on a large node, so it shows
+`measuring…` until it is in. Sizes are cached for five minutes, so the next
+run shows them at once. An older cached size is shown with its age, e.g.
+`exec 96 GiB · cons 50 GiB (2h ago, refreshing in the background)`, while a
+new measurement runs. JSON (`-o json`) and piped output wait for every check
+and print once; the JSON `storage` object carries `measured_at`.
+
+The node APIs are reached through short-lived port-forwards;
 they are not published on `obol.stack`. To query them yourself:
 
 ```bash

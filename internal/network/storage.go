@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,6 +21,18 @@ type StorageStatus struct {
 	// Partial means some of it couldn't be read (permissions) or summed in
 	// time; the sizes are then lower bounds.
 	Partial bool `json:"partial,omitempty"`
+	// MeasuredAt is when the sizes were measured (they may come from the
+	// on-disk cache). Nil when nothing was measured.
+	MeasuredAt *time.Time `json:"measured_at,omitempty"`
+	// Stale means the sizes are an older complete measurement (past the
+	// freshness TTL) because a new one has not finished.
+	Stale bool `json:"stale,omitempty"`
+
+	// Pending: no size is known yet, a measurement is running. Only seen in
+	// progressive updates, never in a final report.
+	Pending bool `json:"-"`
+	// Refreshing: Stale sizes shown while a new measurement runs.
+	Refreshing bool `json:"-"`
 }
 
 // MarshalJSON writes a size that could not be read at all (partial, and
@@ -27,7 +40,7 @@ type StorageStatus struct {
 // human output.
 func (s StorageStatus) MarshalJSON() ([]byte, error) {
 	size := func(n uint64) *uint64 {
-		if s.Partial && n == 0 {
+		if s.Pending || (s.Partial && n == 0) {
 			return nil
 		}
 
@@ -35,85 +48,335 @@ func (s StorageStatus) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(struct {
-		Path           string  `json:"path"`
-		ExecutionBytes *uint64 `json:"execution_bytes"`
-		ConsensusBytes *uint64 `json:"consensus_bytes"`
-		FreeBytes      *uint64 `json:"free_bytes,omitempty"`
-		Partial        bool    `json:"partial,omitempty"`
-	}{s.Path, size(s.ExecutionBytes), size(s.ConsensusBytes), s.FreeBytes, s.Partial})
+		Path           string     `json:"path"`
+		ExecutionBytes *uint64    `json:"execution_bytes"`
+		ConsensusBytes *uint64    `json:"consensus_bytes"`
+		FreeBytes      *uint64    `json:"free_bytes,omitempty"`
+		Partial        bool       `json:"partial,omitempty"`
+		MeasuredAt     *time.Time `json:"measured_at,omitempty"`
+		Stale          bool       `json:"stale,omitempty"`
+	}{s.Path, size(s.ExecutionBytes), size(s.ConsensusBytes), s.FreeBytes, s.Partial, s.MeasuredAt, s.Stale})
 }
 
 // TotalBytes is execution + consensus data.
 func (s *StorageStatus) TotalBytes() uint64 { return s.ExecutionBytes + s.ConsensusBytes }
 
-// storageTTL bounds how often --watch re-walks a node's data directory.
-const storageTTL = time.Minute
-
-type storageCacheEntry struct {
-	at time.Time
-	st *StorageStatus
+// sizeState is what the prober knows about one namespace's data size.
+type sizeState struct {
+	root string
+	// good is the last complete measurement (this process or the disk
+	// cache); last is the last measurement this process finished, which
+	// may be partial.
+	good *SizeSample
+	last *StorageStatus
+	// running is closed when the in-flight measurement ends.
+	running chan struct{}
 }
 
-// storage measures d's data directory, cached for storageTTL so a watch
-// session doesn't walk hundreds of GiB every tick. Nil when unknown.
-func (p *NodeProber) storage(ctx context.Context, d Deployment) *StorageStatus {
+func (p *NodeProber) sizeTTL() time.Duration {
+	if p.SizeFresh > 0 {
+		return p.SizeFresh
+	}
+
+	return SizeFreshTTL
+}
+
+func (p *NodeProber) fresh(at time.Time, now time.Time) bool {
+	age := now.Sub(at)
+	return age >= 0 && age < p.sizeTTL() // a future timestamp is stale
+}
+
+// sizeEntry returns the namespace's state, seeding it from the disk cache.
+// Callers hold sizeMu.
+func (p *NodeProber) sizeEntry(namespace, root string, now time.Time) *sizeState {
+	if p.sizes == nil {
+		p.sizes = map[string]*sizeState{}
+	}
+
+	e, ok := p.sizes[namespace]
+	if ok && e.root == root {
+		return e
+	}
+
+	e = &sizeState{root: root}
+	if s, ok := p.SizeCache.Load(namespace, root); ok && now.Sub(s.MeasuredAt) <= sizeMaxStale {
+		e.good = &s
+	}
+
+	p.sizes[namespace] = e
+
+	return e
+}
+
+// fromSample is base with a complete measurement's sizes.
+func fromSample(base StorageStatus, s SizeSample, stale bool) *StorageStatus {
+	at := s.MeasuredAt
+	base.ExecutionBytes, base.ConsensusBytes = s.ExecutionBytes, s.ConsensusBytes
+	base.MeasuredAt, base.Stale = &at, stale
+
+	return &base
+}
+
+// storage reports d's data size and free space. Free space is read every
+// time. Sizes come from a complete measurement younger than the freshness
+// TTL (in-process or the on-disk SizeCache) when there is one; otherwise
+// one measurement per namespace runs (single-flight) and:
+//   - SizeBackground (--watch): an older value is returned at once, marked
+//     stale, and the measurement finishes in the background;
+//   - SizeStaleWait > 0 (one-shot on a terminal): an older value is shown
+//     and the measurement is waited for up to that long;
+//   - otherwise the measurement is waited for (bounded by its own
+//     timeouts and ctx).
+//
+// publish, when set, receives intermediate states (pending, or stale and
+// refreshing) before storage returns. Every status handed out is a fresh
+// value that is never modified afterwards. Nil when unknown.
+func (p *NodeProber) storage(ctx context.Context, d Deployment, publish func(*StorageStatus)) *StorageStatus {
 	if p.DiskUsage == nil || p.DataDir == "" {
 		return nil
 	}
 
-	now := p.now()
-
-	p.storeMu.Lock()
-	if e, ok := p.stores[d.Namespace]; ok && now.Sub(e.at) < storageTTL {
-		p.storeMu.Unlock()
-		return e.st
-	}
-	p.storeMu.Unlock()
-
 	root := filepath.Join(p.DataDir, d.Namespace)
-
-	entries, err := os.ReadDir(root)
-	if err != nil {
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return nil
 	}
 
+	base := StorageStatus{Path: root}
+	if p.FreeBytes != nil {
+		if free, err := p.FreeBytes(root); err == nil {
+			base.FreeBytes = &free
+		}
+	}
+
+	now := p.now()
+
+	p.sizeMu.Lock()
+	e := p.sizeEntry(d.Namespace, root, now)
+	good := e.good
+
+	if good != nil && p.fresh(good.MeasuredAt, now) {
+		p.sizeMu.Unlock()
+		return fromSample(base, *good, false)
+	}
+
+	// A measurement that came back partial within the TTL is not retried
+	// (a --watch tick must not re-run a failing du every few seconds).
+	if e.running == nil && e.last != nil && e.last.MeasuredAt != nil && p.fresh(*e.last.MeasuredAt, now) {
+		p.sizeMu.Unlock()
+		return p.settled(base, d.Namespace, root)
+	}
+
+	done := e.running
+	if done == nil {
+		done = make(chan struct{})
+		e.running = done
+
+		mctx := ctx
+		if p.sessionCtx != nil {
+			mctx = p.sessionCtx // outlives the tick that started it
+		}
+
+		go p.measure(mctx, d.Namespace, root, done)
+	}
+	p.sizeMu.Unlock()
+
+	if good != nil {
+		stale := fromSample(base, *good, true)
+		stale.Refreshing = true
+
+		if p.SizeBackground {
+			return stale
+		}
+
+		if publish != nil {
+			publish(stale)
+		}
+
+		if p.SizeStaleWait > 0 {
+			timer := time.NewTimer(p.SizeStaleWait)
+			defer timer.Stop()
+
+			select {
+			case <-done:
+				return p.settled(base, d.Namespace, root)
+			case <-timer.C:
+			case <-ctx.Done():
+			}
+
+			return fromSample(base, *good, true)
+		}
+	} else if publish != nil {
+		pending := base
+		pending.Pending = true
+		publish(&pending)
+	}
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+
+	return p.settled(base, d.Namespace, root)
+}
+
+// settled is the best answer once waiting is over: a fresh complete
+// measurement, else an older complete one marked stale, else the last
+// partial result, else unknown.
+func (p *NodeProber) settled(base StorageStatus, namespace, root string) *StorageStatus {
+	now := p.now()
+
+	p.sizeMu.Lock()
+	e := p.sizeEntry(namespace, root, now)
+	good, last := e.good, e.last
+	p.sizeMu.Unlock()
+
+	switch {
+	case good != nil:
+		return fromSample(base, *good, !p.fresh(good.MeasuredAt, now))
+	case last != nil:
+		out := base
+		out.ExecutionBytes, out.ConsensusBytes = last.ExecutionBytes, last.ConsensusBytes
+		out.Partial, out.MeasuredAt = last.Partial, last.MeasuredAt
+
+		return &out
+	default:
+		out := base
+		out.Partial = true // nothing measured: "unknown"
+
+		return &out
+	}
+}
+
+// measure runs one measurement of root and records it: a complete one
+// replaces the good sample (and is written to the disk cache); a partial
+// one never overwrites a good sample.
+func (p *NodeProber) measure(ctx context.Context, namespace, root string, done chan struct{}) {
+	st := p.measureDirs(ctx, root)
+	at := p.now()
+	st.MeasuredAt = &at
+
+	var sample *SizeSample
+	if !st.Partial {
+		sample = &SizeSample{Path: root, ExecutionBytes: st.ExecutionBytes, ConsensusBytes: st.ConsensusBytes, MeasuredAt: at}
+	}
+
+	p.sizeMu.Lock()
+	if e, ok := p.sizes[namespace]; ok && e.running == done {
+		e.last = st
+		if sample != nil {
+			e.good = sample
+		}
+
+		e.running = nil
+	}
+	p.sizeMu.Unlock()
+
+	if sample != nil {
+		_ = p.SizeCache.Store(namespace, *sample, at) // best-effort
+	}
+
+	close(done)
+}
+
+// MeasureSizes measures every deployment's data directory now, ignoring
+// any cached value, and records complete results in the cache (the
+// detached refresh behind a one-shot `network status`).
+func (p *NodeProber) MeasureSizes(ctx context.Context, deployments []Deployment) {
+	if p.DiskUsage == nil || p.DataDir == "" {
+		return
+	}
+
+	var wg sync.WaitGroup
+
+	for _, d := range deployments {
+		root := filepath.Join(p.DataDir, d.Namespace)
+		if info, err := os.Stat(root); err != nil || !info.IsDir() {
+			continue
+		}
+
+		done := make(chan struct{})
+
+		p.sizeMu.Lock()
+		e := p.sizeEntry(d.Namespace, root, p.now())
+		e.running = done
+		p.sizeMu.Unlock()
+
+		wg.Go(func() { p.measure(ctx, d.Namespace, root, done) })
+	}
+
+	wg.Wait()
+}
+
+// measureDirs sums the execution-* and consensus-* PVC dirs under root:
+// a host walk first (3s bound), then one in-node du for the dirs the walk
+// couldn't read.
+func (p *NodeProber) measureDirs(ctx context.Context, root string) *StorageStatus {
 	st := &StorageStatus{Path: root}
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		st.Partial = true
+		return st
+	}
+
+	outer := ctx // the node fallback has its own, longer bound
 
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
+	sizes := map[string]uint64{}
+
+	var unread []string
+
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || !isNodeDataDir(e.Name()) {
 			continue
 		}
 
-		n, partial, err := p.DiskUsage(ctx, filepath.Join(root, e.Name()))
+		dir := filepath.Join(root, e.Name())
+
+		n, partial, err := p.DiskUsage(ctx, dir)
 		if err != nil || partial {
-			st.Partial = true
+			unread = append(unread, dir)
 		}
 
-		switch {
-		case strings.HasPrefix(e.Name(), "execution-"):
+		sizes[dir] = n
+	}
+
+	// The PVC dirs belong to the clients' uids, so the walk above usually
+	// can't read them. Measure those from inside the node instead.
+	if len(unread) > 0 && p.NodeDiskUsage != nil {
+		if measured, err := p.NodeDiskUsage(outer, unread); err == nil {
+			still := unread[:0]
+
+			for _, dir := range unread {
+				if n, ok := measured[dir]; ok {
+					sizes[dir] = n
+				} else {
+					still = append(still, dir)
+				}
+			}
+
+			unread = still
+		}
+	}
+
+	st.Partial = len(unread) > 0
+
+	for dir, n := range sizes {
+		if strings.HasPrefix(filepath.Base(dir), "execution-") {
 			st.ExecutionBytes += n
-		case strings.HasPrefix(e.Name(), "consensus-"):
+		} else {
 			st.ConsensusBytes += n
 		}
 	}
 
-	if p.FreeBytes != nil {
-		if free, err := p.FreeBytes(root); err == nil {
-			st.FreeBytes = &free
-		}
-	}
-
-	p.storeMu.Lock()
-	if p.stores == nil {
-		p.stores = map[string]storageCacheEntry{}
-	}
-	p.stores[d.Namespace] = storageCacheEntry{at: now, st: st}
-	p.storeMu.Unlock()
-
 	return st
+}
+
+// isNodeDataDir reports a node's PVC directory (execution-* or consensus-*).
+func isNodeDataDir(name string) bool {
+	return strings.HasPrefix(name, "execution-") || strings.HasPrefix(name, "consensus-")
 }
 
 // dirUsage sums file sizes under dir. Unreadable entries and a context

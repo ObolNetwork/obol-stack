@@ -49,6 +49,12 @@ backfill), pod problems with a hint, data size and a Grafana link.
 Node and eRPC APIs are reached through kubectl port-forwards on the stack
 kubeconfig; nothing is exposed on obol.stack.
 
+On a terminal the report appears at once and fills in as probes answer.
+Data sizes are cached for 5 minutes across runs; an older size is shown
+with its age while a new measurement runs (in the background when it
+takes more than a few seconds). JSON and piped output wait for everything
+and print once.
+
 --watch redraws every --interval, keeps the port-forwards open and adds
 rates and ETAs per stage. With -o json --watch it prints one JSON object
 per line (NDJSON) per tick. Ctrl-C exits.
@@ -78,6 +84,11 @@ Examples:
 				Value: 5 * time.Second,
 				Usage: "Refresh interval for --watch",
 			},
+			&cli.BoolFlag{
+				Name:   "refresh-sizes",
+				Hidden: true,
+				Usage:  "Measure data sizes into the cache and exit (the detached refresh behind a terminal status)",
+			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			u := getUI(cmd)
@@ -88,6 +99,11 @@ Examples:
 			deployments, err := selectDeployments(installed, arg)
 			if err != nil {
 				return err
+			}
+
+			if cmd.Bool("refresh-sizes") {
+				refreshSizes(ctx, cfg, deployments)
+				return nil
 			}
 
 			watch := cmd.Bool("watch")
@@ -121,19 +137,40 @@ Examples:
 				return watchStatus(ctx, u, prober, reselect, &opts, interval, os.Stdout, terminalWidth)
 			}
 
-			probeCtx, cancel := context.WithTimeout(ctx, statusBudget)
-			report := prober.Gather(probeCtx, deployments, opts)
-			cancel()
-			prober.Close()
+			ro := renderOptions{Verbose: u.IsVerbose(), NoProbe: opts.NoProbe}
 
-			fillUpstreamCounts(&report)
+			var report network.StatusReport
 
-			if u.IsJSON() {
-				if err := u.JSON(report); err != nil {
-					return err
+			if !opts.NoProbe && canDrawLive(u) {
+				// Draw what's known at once; don't wait long for a slow
+				// du when an older size is cached (a detached refresh
+				// updates it for next time).
+				prober.SizeStaleWait = staleSizeWait
+
+				var interrupted bool
+
+				report, interrupted = liveStatus(ctx, prober, deployments, opts, ro, os.Stdout, terminalWidth, terminalHeight,
+					func() bool { return startSizeRefresh(cfg, arg) })
+				prober.Close()
+
+				if interrupted {
+					return cli.Exit("", exitInterrupted)
 				}
 			} else {
-				u.Print(strings.TrimRight(renderStatus(report, renderOptions{Verbose: u.IsVerbose(), NoProbe: opts.NoProbe}), "\n"))
+				probeCtx, cancel := context.WithTimeout(ctx, statusBudget)
+				report = prober.Gather(probeCtx, deployments, opts)
+				cancel()
+				prober.Close()
+
+				fillUpstreamCounts(&report)
+
+				if u.IsJSON() {
+					if err := u.JSON(report); err != nil {
+						return err
+					}
+				} else {
+					u.Print(strings.TrimRight(renderStatus(report, ro), "\n"))
+				}
 			}
 
 			if !opts.NoProbe {
@@ -217,20 +254,47 @@ func watchStatus(ctx context.Context, u *ui.UI, prober *network.NodeProber, depl
 	prober.StartSession(ctx)
 	defer prober.Close()
 
+	// Re-measure data sizes every minute, in the background: a tick shows
+	// the last size (marked stale) instead of waiting for du.
+	prober.SizeFresh = network.SizeWatchTTL
+	prober.SizeBackground = true
+
 	tracker := network.NewRateTracker()
 	enc := json.NewEncoder(out)
 	human := !u.IsJSON()
-	drawn := 0
+	lf := &liveFrame{out: out, width: width}
 
 	if human {
 		fmt.Fprint(out, "\x1b[?25l") // hide the cursor while redrawing
 		defer fmt.Fprint(out, "\x1b[?25h")
 	}
 
-	for {
-		tickCtx, cancel := context.WithTimeout(ctx, statusBudget)
-		report := prober.Gather(tickCtx, deployments(), *opts)
-		cancel()
+	frame := func(r network.StatusReport, spinner string) string {
+		return ui.Paint("dim", fmt.Sprintf("obol network status · every %s · %s · Ctrl-C to quit",
+			interval, r.Time.Format("15:04:05"))) + "\n\n" +
+			renderStatus(r, renderOptions{Verbose: u.IsVerbose(), NoProbe: opts.NoProbe, Watch: true, Spinner: spinner})
+	}
+
+	for first := true; ; first = false {
+		gather := func(onUpdate func(network.StatusReport)) network.StatusReport {
+			tickCtx, cancel := context.WithTimeout(ctx, statusBudget)
+			defer cancel()
+
+			o := *opts
+			o.OnUpdate = onUpdate
+
+			return prober.Gather(tickCtx, deployments(), o)
+		}
+
+		var report network.StatusReport
+
+		// The first tick fills in as probes report; later ticks keep the
+		// previous frame on screen until the new report is complete.
+		if first && human {
+			report, _ = gatherLive(ctx, gather, frame, lf, spinnerTick)
+		} else {
+			report = gather(nil)
+		}
 
 		if ctx.Err() != nil {
 			break
@@ -240,16 +304,7 @@ func watchStatus(ctx context.Context, u *ui.UI, prober *network.NodeProber, depl
 		fillUpstreamCounts(&report)
 
 		if human {
-			frame := ui.Paint("dim", fmt.Sprintf("obol network status · every %s · %s · Ctrl-C to quit",
-				interval, report.Time.Format("15:04:05"))) + "\n\n" +
-				renderStatus(report, renderOptions{Verbose: u.IsVerbose(), NoProbe: opts.NoProbe, Watch: true})
-
-			if drawn > 0 {
-				fmt.Fprintf(out, "\x1b[%dA\r\x1b[J", drawn)
-			}
-
-			fmt.Fprint(out, frame)
-			drawn = physicalLines(frame, width())
+			lf.draw(frame(report, ""))
 		} else if err := enc.Encode(report); err != nil {
 			return err
 		}
@@ -292,6 +347,14 @@ type renderOptions struct {
 	Verbose bool
 	NoProbe bool
 	Watch   bool
+	// Spinner is the current spinner frame for parts still being
+	// measured ("" in a static frame).
+	Spinner string
+	// BackgroundRefresh: a detached refresh of stale data sizes was
+	// started (one-shot on a terminal).
+	BackgroundRefresh bool
+
+	now time.Time // the report's time, for "2h ago"
 }
 
 const (
@@ -313,6 +376,8 @@ func (b *statusBuilder) blank() { b.WriteByte('\n') }
 // redraw it in place).
 func renderStatus(r network.StatusReport, o renderOptions) string {
 	var b statusBuilder
+
+	o.now = r.Time
 
 	nodes := map[string]network.NodeStatus{}
 	for _, n := range r.Nodes {
@@ -344,8 +409,16 @@ func renderERPC(b *statusBuilder, st network.ERPCStatus, nodes map[string]networ
 		health = ui.Paint("dim", "unknown")
 	}
 
+	if st.Pending {
+		health = ui.Paint("dim", pendingLabel(o, "checking…"))
+	}
+
 	b.linef("%s", ui.Heading(fmt.Sprintf("RPC gateway (eRPC)  ·  %s/<network>  ·  %s", st.Endpoint, health)))
 	b.linef("%s%s", indent, ui.Paint("dim", "Routes reads to the best upstream per chain; local nodes are tried first."))
+
+	if st.Pending {
+		return
+	}
 
 	for _, p := range st.Pods {
 		if o.Verbose {
@@ -386,7 +459,9 @@ func renderERPC(b *statusBuilder, st network.ERPCStatus, nodes map[string]networ
 
 			label := "local " + up.Deployment
 			kind := "dim"
-			if n, ok := nodes[up.Deployment]; ok {
+			if n, ok := nodes[up.Deployment]; ok && n.Pending {
+				label += " (checking…)"
+			} else if ok {
 				label += " (" + upstreamStateLabel(n.Verdict.State) + ")"
 				kind = verdictKind(n.Verdict.State)
 			}
@@ -571,6 +646,14 @@ func renderNode(b *statusBuilder, n network.NodeStatus, chains []network.ERPCCha
 	}
 
 	b.linef("%s", ui.Heading(title))
+
+	if n.Pending {
+		b.linef("%s%s", indent, ui.Paint("dim", pendingLabel(o, "checking pods and node APIs…")))
+		renderNodeFooter(b, n, o)
+
+		return
+	}
+
 	b.linef("%s%s", indent, nodeHeadline(n, chains))
 
 	switch n.Verdict.State {
@@ -608,28 +691,7 @@ func renderNodeFooter(b *statusBuilder, n network.NodeStatus, o renderOptions) {
 	b.blank()
 
 	if s := n.Storage; s != nil {
-		size := func(n uint64) string {
-			switch {
-			case !s.Partial:
-				return network.FormatBytes(n)
-			case n == 0:
-				// The node's uid owns the dirs, so nothing was readable.
-				return "unknown"
-			default:
-				return "≥" + network.FormatBytes(n)
-			}
-		}
-
-		line := fmt.Sprintf("exec %s · cons %s", size(s.ExecutionBytes), size(s.ConsensusBytes))
-		if s.FreeBytes != nil {
-			line += fmt.Sprintf(" · %s free", network.FormatBytes(*s.FreeBytes))
-		}
-
-		if o.Verbose {
-			line += ui.Paint("dim", "  ("+s.Path+")")
-		}
-
-		b.linef("%s%s  %s", indent, ui.Paint("dim", fmt.Sprintf("%-9s", "Data")), line)
+		b.linef("%s%s  %s", indent, ui.Paint("dim", fmt.Sprintf("%-9s", "Data")), dataLine(s, o))
 	}
 
 	if o.Verbose && len(n.Pods) > 0 {
@@ -659,6 +721,63 @@ func renderNodeFooter(b *statusBuilder, n network.NodeStatus, o renderOptions) {
 	if n.GrafanaURL != "" {
 		b.linef("%s%s  %s", indent, ui.Paint("dim", fmt.Sprintf("%-9s", "Grafana")), n.GrafanaURL)
 	}
+}
+
+// pendingLabel is "⠹ measuring…" while a frame is live, the bare text in a
+// static one.
+func pendingLabel(o renderOptions, text string) string {
+	if o.Spinner == "" {
+		return text
+	}
+
+	return o.Spinner + " " + text
+}
+
+// dataLine is the Data row: sizes (pending, stale or partial) and free
+// space.
+func dataLine(s *network.StorageStatus, o renderOptions) string {
+	var line string
+
+	if s.Pending {
+		line = pendingLabel(o, "measuring…")
+	} else {
+		size := func(n uint64) string {
+			switch {
+			case !s.Partial:
+				return network.FormatBytes(n)
+			case n == 0:
+				// The node's uid owns the dirs, so nothing was readable.
+				return "unknown"
+			default:
+				return "≥" + network.FormatBytes(n)
+			}
+		}
+
+		line = fmt.Sprintf("exec %s · cons %s", size(s.ExecutionBytes), size(s.ConsensusBytes))
+
+		if s.Stale && s.MeasuredAt != nil {
+			note := network.Ago(o.now.Sub(*s.MeasuredAt)) + " ago"
+
+			switch {
+			case s.Refreshing:
+				note += ", " + pendingLabel(o, "refreshing…")
+			case o.BackgroundRefresh:
+				note += ", refreshing in the background"
+			}
+
+			line += ui.Paint("dim", " ("+note+")")
+		}
+	}
+
+	if s.FreeBytes != nil {
+		line += fmt.Sprintf(" · %s free", network.FormatBytes(*s.FreeBytes))
+	}
+
+	if o.Verbose {
+		line += ui.Paint("dim", "  ("+s.Path+")")
+	}
+
+	return line
 }
 
 // nodeHeadline is the verdict as one glyph-led sentence.

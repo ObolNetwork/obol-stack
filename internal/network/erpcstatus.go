@@ -89,6 +89,8 @@ type ERPCStatus struct {
 	Upstreams []ERPCChainCount `json:"upstreams"`
 	Chains    []ERPCChain      `json:"chains"`
 	Error     string           `json:"error,omitempty"`
+	// Pending: not read yet (progressive updates only).
+	Pending bool `json:"-"`
 }
 
 // StatusOptions tunes Gather.
@@ -99,6 +101,13 @@ type StatusOptions struct {
 	// Installed is every installed deployment, used to link eRPC's local
 	// upstreams to them. Defaults to the probed deployments.
 	Installed []Deployment
+	// OnUpdate, when set, receives a snapshot of the report each time a
+	// part of it is in (eRPC, a node's pods/EL/CL, a node's free space or
+	// data size); parts not in yet are marked Pending. It is called with
+	// Gather's lock held, one call at a time, so it must not block (hand
+	// the snapshot to another goroutine). Snapshots are never modified
+	// after the call. Gather's return value is the final report.
+	OnUpdate func(StatusReport)
 }
 
 // StatusReport is `obol network status`: the gateway plus each node.
@@ -123,12 +132,21 @@ func (r StatusReport) Unhealthy() []string {
 
 // Gather builds the whole status report: eRPC (pods, config, which upstream
 // serves each chain right now) and every deployment, concurrently. It never
-// fails; problems are reported inside the result.
+// fails; problems are reported inside the result. opts.OnUpdate gets
+// progressive snapshots.
 func (p *NodeProber) Gather(ctx context.Context, deployments []Deployment, opts StatusOptions) StatusReport {
-	report := StatusReport{
+	b := &reportBuilder{onUpdate: opts.OnUpdate, r: StatusReport{
 		Time:  p.now().UTC(),
-		ERPC:  ERPCStatus{Endpoint: ERPCEndpoint, Health: ERPCUnknown, Pods: []ERPCPod{}, Upstreams: []ERPCChainCount{}, Chains: []ERPCChain{}},
-		Nodes: []NodeStatus{},
+		ERPC:  ERPCStatus{Endpoint: ERPCEndpoint, Health: ERPCUnknown, Pods: []ERPCPod{}, Upstreams: []ERPCChainCount{}, Chains: []ERPCChain{}, Pending: true},
+		Nodes: make([]NodeStatus, len(deployments)),
+	}}
+
+	for i, d := range deployments {
+		if opts.NoProbe {
+			b.r.Nodes[i] = Unprobed(d, "not probed (--no-probe)")
+		} else {
+			b.r.Nodes[i] = pendingNode(d)
+		}
 	}
 
 	installed := opts.Installed
@@ -138,23 +156,63 @@ func (p *NodeProber) Gather(ctx context.Context, deployments []Deployment, opts 
 
 	var wg sync.WaitGroup
 
-	wg.Go(func() { report.ERPC = p.gatherERPC(ctx, installed, opts.NoProbe) })
 	wg.Go(func() {
-		if opts.NoProbe {
-			for _, d := range deployments {
-				report.Nodes = append(report.Nodes, Unprobed(d, "not probed (--no-probe)"))
-			}
-
-			return
-		}
-
-		report.Nodes = p.ProbeAll(ctx, deployments)
+		st := p.gatherERPC(ctx, installed, opts.NoProbe)
+		b.update(func(r *StatusReport) { r.ERPC = st })
 	})
+
+	if !opts.NoProbe {
+		for i, d := range deployments {
+			wg.Go(func() {
+				p.probeInto(ctx, d, func(f func(*NodeStatus)) {
+					b.update(func(r *StatusReport) { f(&r.Nodes[i]) })
+				})
+			})
+		}
+	}
+
 	wg.Wait()
 
-	linkNodesToERPC(report.Nodes, report.ERPC.Chains)
+	return b.snapshot()
+}
 
-	return report
+// reportBuilder is the report Gather fills in from concurrent probes.
+// Each part is built privately and assigned under mu, so a snapshot (a
+// copy of the report with its own Nodes slice) is never written to again.
+type reportBuilder struct {
+	mu       sync.Mutex
+	r        StatusReport
+	onUpdate func(StatusReport)
+}
+
+func (b *reportBuilder) update(f func(*StatusReport)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	f(&b.r)
+
+	if b.onUpdate != nil {
+		b.onUpdate(b.snapshotLocked())
+	}
+}
+
+func (b *reportBuilder) snapshot() StatusReport {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.snapshotLocked()
+}
+
+func (b *reportBuilder) snapshotLocked() StatusReport {
+	s := b.r
+	s.Nodes = slices.Clone(b.r.Nodes)
+
+	// Until eRPC is read every node would look unregistered.
+	if !s.ERPC.Pending {
+		linkNodesToERPC(s.Nodes, s.ERPC.Chains)
+	}
+
+	return s
 }
 
 func (p *NodeProber) gatherERPC(ctx context.Context, installed []Deployment, noProbe bool) ERPCStatus {

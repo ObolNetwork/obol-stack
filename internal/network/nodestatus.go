@@ -134,6 +134,9 @@ type NodeStatus struct {
 	// behind they will be.
 	StoppedFor *StoppedFor `json:"stopped_for,omitempty"`
 	Verdict    Verdict     `json:"verdict"`
+	// Pending: the pods/EL/CL probes have not reported yet (progressive
+	// updates only; never set in a final report).
+	Pending bool `json:"-"`
 }
 
 // GrafanaNodeURL is the obol-eth-node dashboard filtered to one namespace.
@@ -166,6 +169,10 @@ type NodeProber struct {
 	// DiskUsage sums the bytes under dir (partial when it could not read
 	// everything in time). Nil disables the Data line.
 	DiskUsage func(ctx context.Context, dir string) (bytes uint64, partial bool, err error)
+	// NodeDiskUsage measures dirs from inside the cluster node (k3d), for
+	// the ones the host walk couldn't read (they belong to the clients'
+	// uids). Returns sizes by host path; nil disables the fallback.
+	NodeDiskUsage func(ctx context.Context, dirs []string) (map[string]uint64, error)
 	// FreeBytes reports free space on the filesystem holding path.
 	FreeBytes func(path string) (uint64, error)
 	// DataDir is the host directory holding PVC data (<ns>/<pvc>).
@@ -175,9 +182,23 @@ type NodeProber struct {
 	// Now is the clock for "last 3m ago" (defaults to time.Now).
 	Now func() time.Time
 
-	pool    *forwardPool
-	storeMu sync.Mutex
-	stores  map[string]storageCacheEntry
+	// SizeCache persists data-size measurements across runs (nil: this
+	// process only).
+	SizeCache *SizeCache
+	// SizeFresh is how old a size measurement may be and still be reused
+	// without re-measuring (default SizeFreshTTL).
+	SizeFresh time.Duration
+	// SizeBackground returns an older size at once, marked stale, while a
+	// new measurement runs in the background (--watch).
+	SizeBackground bool
+	// SizeStaleWait bounds how long to wait for a new measurement when an
+	// older size is known (0: wait for the measurement).
+	SizeStaleWait time.Duration
+
+	pool       *forwardPool
+	sessionCtx context.Context //nolint:containedctx // bounds background size measurements of a session
+	sizeMu     sync.Mutex
+	sizes      map[string]*sizeState
 }
 
 // NewKubectlNodeProber returns a prober that reaches the cluster through
@@ -194,10 +215,12 @@ func NewKubectlNodeProber(cfg *config.Config) *NodeProber {
 		ERPCConfig: func(context.Context) (map[string]any, error) {
 			return fetchERPCConfig(cfg)
 		},
-		DiskUsage: dirUsage,
-		FreeBytes: freeDiskBytes,
-		DataDir:   cfg.DataDir,
-		HTTP:      &http.Client{Timeout: 3 * time.Second},
+		DiskUsage:     dirUsage,
+		NodeDiskUsage: k3dNodeDiskUsage(cfg),
+		FreeBytes:     freeDiskBytes,
+		DataDir:       cfg.DataDir,
+		HTTP:          &http.Client{Timeout: 3 * time.Second},
+		SizeCache:     NewSizeCache(cfg.StateDir),
 	}
 }
 
@@ -213,6 +236,7 @@ func (p *NodeProber) now() time.Time {
 // bounds the forwards' lifetime (cancel it, or call Close, to stop them).
 func (p *NodeProber) StartSession(ctx context.Context) {
 	p.pool = newForwardPool(ctx, p.Forward)
+	p.sessionCtx = ctx
 }
 
 // Close closes every forward a session kept open. Safe without a session.
@@ -276,47 +300,98 @@ func Unprobed(d Deployment, summary string) NodeStatus {
 // computes its verdict. Every failure degrades into the result; it never
 // returns an error.
 func (p *NodeProber) Probe(ctx context.Context, d Deployment) NodeStatus {
-	st := NodeStatus{Deployment: d, Pods: []PodStatus{}, Problems: []PodProblem{}}
+	st := pendingNode(d)
+
+	var mu sync.Mutex
+
+	p.probeInto(ctx, d, func(f func(*NodeStatus)) {
+		mu.Lock()
+		defer mu.Unlock()
+		f(&st)
+	})
+
+	return st
+}
+
+// pendingNode is a deployment whose probes have not reported yet.
+func pendingNode(d Deployment) NodeStatus {
+	return NodeStatus{Deployment: d, Pods: []PodStatus{}, Problems: []PodProblem{}, Pending: true}
+}
+
+// probeInto probes d and hands each finished part to apply, which runs f
+// on the node's status (under the caller's lock). The pods + EL + CL
+// part (with the verdict) and the data size report separately, so a slow
+// size measurement never holds back the verdict. Returns when both are in.
+func (p *NodeProber) probeInto(ctx context.Context, d Deployment, apply func(func(*NodeStatus))) {
+	setStorage := func(s *StorageStatus) { apply(func(st *NodeStatus) { st.Storage = s }) }
 
 	if d.Type != TypeEthereum {
-		st.Verdict = Verdict{State: VerdictNotSupported, Summary: fmt.Sprintf("live status not implemented for %s; see obol kubectl get pods -n %s", d.Type, d.Namespace)}
-		return st
+		apply(func(st *NodeStatus) {
+			st.Pending = false
+			st.Verdict = Verdict{State: VerdictNotSupported, Summary: fmt.Sprintf("live status not implemented for %s; see obol kubectl get pods -n %s", d.Type, d.Namespace)}
+		})
+
+		return
 	}
 
-	st.GrafanaURL = GrafanaNodeURL(d.Namespace)
-
 	if d.Error != "" {
-		st.Verdict = Verdict{State: VerdictNotProbed, Summary: d.Error}
-		return st
+		apply(func(st *NodeStatus) {
+			st.Pending = false
+			st.GrafanaURL = GrafanaNodeURL(d.Namespace)
+			st.Verdict = Verdict{State: VerdictNotProbed, Summary: d.Error}
+		})
+
+		return
 	}
 
 	if d.Stopped {
-		st.Storage = p.storage(ctx, d)
-		st.StoppedFor = StoppedForAt(d, time.Now())
-		st.Verdict = Verdict{State: VerdictStopped, Summary: stoppedSummary(st.StoppedFor)}
+		stopped := StoppedForAt(d, time.Now())
+		apply(func(st *NodeStatus) {
+			st.Pending = false
+			st.GrafanaURL = GrafanaNodeURL(d.Namespace)
+			st.StoppedFor = stopped
+			st.Verdict = Verdict{State: VerdictStopped, Summary: stoppedSummary(stopped)}
+		})
+		setStorage(p.storage(ctx, d, setStorage))
 
-		return st
+		return
 	}
 
-	var wg sync.WaitGroup
+	apply(func(st *NodeStatus) { st.GrafanaURL = GrafanaNodeURL(d.Namespace) })
+
+	var outer sync.WaitGroup
+
+	outer.Go(func() { setStorage(p.storage(ctx, d, setStorage)) })
+
+	var (
+		wg      sync.WaitGroup
+		pods    = []PodStatus{}
+		podsErr string
+		el      *ExecutionStatus
+		cl      *ConsensusStatus
+	)
 
 	wg.Go(func() {
-		pods, err := p.Pods(ctx, d.Namespace)
+		got, err := p.Pods(ctx, d.Namespace)
 		if err != nil {
-			st.PodsError = err.Error()
+			podsErr = err.Error()
 			return
 		}
-		st.Pods = pods
+		pods = got
 	})
-	wg.Go(func() { st.Execution = p.probeExecution(ctx, d.Namespace) })
-	wg.Go(func() { st.Consensus = p.probeConsensus(ctx, d.Namespace) })
-	wg.Go(func() { st.Storage = p.storage(ctx, d) })
+	wg.Go(func() { el = p.probeExecution(ctx, d.Namespace) })
+	wg.Go(func() { cl = p.probeConsensus(ctx, d.Namespace) })
 	wg.Wait()
 
-	st.Problems = PodProblems(d, st.Pods, p.now())
-	st.Verdict = ComputeVerdict(st.Pods, st.Execution, st.Consensus)
+	problems := PodProblems(d, pods, p.now())
+	verdict := ComputeVerdict(pods, el, cl)
 
-	return st
+	apply(func(st *NodeStatus) {
+		st.Pods, st.PodsError, st.Execution, st.Consensus = pods, podsErr, el, cl
+		st.Problems, st.Verdict, st.Pending = problems, verdict, false
+	})
+
+	outer.Wait()
 }
 
 func (p *NodeProber) probeExecution(ctx context.Context, namespace string) *ExecutionStatus {

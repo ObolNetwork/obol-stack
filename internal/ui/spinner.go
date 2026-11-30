@@ -74,3 +74,9 @@ func (u *UI) RunWithSpinner(msg string, fn func() error) error {
 
 	return err
 }
+
+// SpinnerFrame is frame i of the braille spinner, for callers that draw
+// their own frames (e.g. `network status` redrawing a whole report).
+func SpinnerFrame(i int) string {
+	return spinnerFrames[((i%len(spinnerFrames))+len(spinnerFrames))%len(spinnerFrames)]
+}
