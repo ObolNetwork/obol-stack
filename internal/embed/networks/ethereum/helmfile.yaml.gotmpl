@@ -164,13 +164,13 @@ releases:
             tag: v1.17.10
             {{- else if eq .Values.executionClient "nethermind" }}
             # renovate: datasource=github-releases depName=NethermindEth/nethermind
-            tag: "2.3.0-rc"
+            tag: "2.3.0"
             {{- else if eq .Values.executionClient "besu" }}
             # renovate: datasource=github-releases depName=hyperledger/besu
             tag: "26.11.3"
             {{- else if eq .Values.executionClient "erigon" }}
             # renovate: datasource=github-releases depName=erigontech/erigon
-            tag: v3.8.2
+            tag: v3.8.3
             {{- end }}
           {{- if eq .Values.executionClient "reth" }}
           # reth keeps p2p (30303) closed while running post-crash consistency
@@ -237,20 +237,27 @@ releases:
           {{- end }}
           image:
             {{- if eq .Values.consensusClient "lighthouse" }}
+            {{- if eq .Values.network "hoodi" }}
+            # Hoodi only: Lighthouse's first release that schedules Hoodi's Gloas
+            # fork (2026-12-15) is a release candidate. Other networks stay on
+            # the stable line; drop this branch once v8.4.0 ships.
+            tag: v8.4.0-rc.1
+            {{- else }}
             # renovate: datasource=github-releases depName=sigp/lighthouse
             tag: v8.3.3
+            {{- end }}
             {{- else if eq .Values.consensusClient "prysm" }}
             # renovate: datasource=github-releases depName=OffchainLabs/prysm
             tag: v7.3.2
             {{- else if eq .Values.consensusClient "teku" }}
             # renovate: datasource=github-releases depName=Consensys/teku
-            tag: "26.11.0"
+            tag: "26.11.1"
             {{- else if eq .Values.consensusClient "nimbus" }}
             # renovate: datasource=docker depName=statusim/nimbus-eth2
-            tag: multiarch-v26.10.2
+            tag: multiarch-v26.11.2
             {{- else if eq .Values.consensusClient "lodestar" }}
             # renovate: datasource=github-releases depName=ChainSafe/lodestar
-            tag: v1.51.0
+            tag: v2.0.0
             {{- else if eq .Values.consensusClient "grandine" }}
             # renovate: datasource=docker depName=sifrai/grandine
             tag: "2.0.6"
@@ -258,7 +265,7 @@ releases:
             # alpha.18 changed the on-disk format: data from older Silver
             # needs a fresh checkpoint sync (obol network sync checks this).
             # renovate: datasource=docker depName=ghcr.io/gattaca-com/silver
-            tag: v0.1.0-alpha.23
+            tag: v0.1.0-alpha.25
             {{- end }}
           {{- if eq .Values.consensusClient "silver" }}
           httpPort: {{ $beaconPort }}

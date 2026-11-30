@@ -27,7 +27,7 @@ func TestPinnedImageTags_EveryClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pins := pinnedImageTags(helmfile)
+	pins := pinnedImageTags(helmfile, "mainnet")
 
 	enum := regexp.MustCompile(`(?m)^# @enum (.+)\n# @default \S+\n# @description (Execution|Consensus) layer client`)
 	matches := enum.FindAllStringSubmatch(string(values), -1)
