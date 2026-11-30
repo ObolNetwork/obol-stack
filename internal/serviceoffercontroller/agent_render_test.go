@@ -166,6 +166,9 @@ func TestAgentManifests_DeploymentUsesFSGroup(t *testing.T) {
 	}
 
 	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if podSpec["automountServiceAccountToken"] != false {
+		t.Fatalf("automountServiceAccountToken = %v, want false (sub-agents have no K8s RBAC)", podSpec["automountServiceAccountToken"])
+	}
 	securityContext := podSpec["securityContext"].(map[string]any)
 	if securityContext["runAsNonRoot"] != true {
 		t.Fatalf("runAsNonRoot = %v, want true", securityContext["runAsNonRoot"])

@@ -1580,11 +1580,28 @@ func ensureStorefrontRenderer(cfg *config.Config, publicHosts []string) error {
 						"labels": labels,
 					},
 					"spec": map[string]any{
+						"automountServiceAccountToken": false,
+						// USER in Dockerfile.public-storefront is the name "nextjs";
+						// kubelet needs a numeric uid to verify runAsNonRoot.
+						"securityContext": map[string]any{
+							"runAsNonRoot": true,
+							"runAsUser":    int64(1001),
+							"runAsGroup":   int64(1001),
+							"seccompProfile": map[string]any{
+								"type": "RuntimeDefault",
+							},
+						},
 						"containers": []map[string]any{
 							{
 								"name":            "storefront",
 								"image":           storefrontImage(cfg),
 								"imagePullPolicy": "IfNotPresent",
+								"securityContext": map[string]any{
+									"allowPrivilegeEscalation": false,
+									"capabilities": map[string]any{
+										"drop": []string{"ALL"},
+									},
+								},
 								"ports": []map[string]any{
 									{"containerPort": 3000, "name": "http"},
 								},

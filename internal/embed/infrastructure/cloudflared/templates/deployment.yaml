@@ -68,8 +68,19 @@ spec:
       labels:
         app.kubernetes.io/name: cloudflared
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: cloudflared
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
           args:
             - tunnel
