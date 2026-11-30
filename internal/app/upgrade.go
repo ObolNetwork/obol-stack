@@ -67,6 +67,8 @@ func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOption
 		return err
 	}
 
+	downgrade := false
+
 	if previous == opts.Version {
 		u.Infof("%s is already on chart version %s; syncing", identifier, opts.Version)
 	} else {
@@ -81,7 +83,7 @@ func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOption
 			deployed = live.ChartVersion
 		}
 
-		printDowngradeNote(u, deployed, opts.Version)
+		downgrade = printDowngradeNote(u, deployed, opts.Version)
 	}
 
 	if meta.ValuesMode == ValuesModeFullDefaults {
@@ -104,7 +106,7 @@ func Upgrade(cfg *config.Config, u *ui.UI, identifier string, opts UpgradeOption
 		return err
 	}
 
-	u.Printf("values.yaml was not changed. New chart settings: %s", "obol helm show values <chart> --version "+opts.Version+
+	printValuesNote(u, downgrade, "obol helm show values <chart> --version "+opts.Version+
 		" (and values-examples/obol-stack.yaml in the chart, if it ships one)")
 
 	return nil
@@ -124,7 +126,7 @@ func upgradeLocal(cfg *config.Config, u *ui.UI, identifier string, meta *AppMeta
 		return fmt.Errorf("the chart at %s is %s, not %s", lc.Path, lc.Version, opts.Version)
 	}
 
-	deployed := ""
+	deployed, downgrade := "", false
 
 	if live, err := liveRelease(cfg, meta.Namespace, meta.Release); err != nil {
 		u.Warnf("Could not read helm release %s: %v", meta.Release, err)
@@ -139,25 +141,39 @@ func upgradeLocal(cfg *config.Config, u *ui.UI, identifier string, meta *AppMeta
 		u.Infof("%s already runs chart %s %s; syncing the chart at %s (its templates may still have changed)", identifier, lc.Name, lc.Version, lc.Path)
 	default:
 		u.Infof("Upgrading %s: chart %s %s → %s (local: %s)", identifier, lc.Name, deployed, lc.Version, lc.Path)
-		printDowngradeNote(u, deployed, lc.Version)
+		downgrade = printDowngradeNote(u, deployed, lc.Version)
 	}
 
 	if err := SyncWithOptions(cfg, u, identifier, SyncOptions{Force: opts.Force}); err != nil {
 		return err
 	}
 
-	u.Printf("values.yaml was not changed. New chart settings: %s (and %s in the chart, if it ships one)",
-		"obol helm show values "+lc.Path, stackExampleValuesPath)
+	printValuesNote(u, downgrade, fmt.Sprintf("obol helm show values %s (and %s in the chart, if it ships one)", lc.Path, stackExampleValuesPath))
 
 	return nil
 }
 
-// printDowngradeNote prints one line when target is an older chart version
-// than deployed.
-func printDowngradeNote(u *ui.UI, deployed, target string) {
-	if isDowngrade(deployed, target) {
-		u.Printf("  Note: chart %s is older than the deployed %s, so this is a downgrade (values.yaml is kept as it is)", target, deployed)
+// printValuesNote closes an upgrade. After a downgrade there are no new
+// chart settings to point at.
+func printValuesNote(u *ui.UI, downgrade bool, showValues string) {
+	if downgrade {
+		u.Print("values.yaml was not changed.")
+		return
 	}
+
+	u.Printf("values.yaml was not changed. New chart settings: %s", showValues)
+}
+
+// printDowngradeNote prints one line when target is an older chart version
+// than deployed, and reports whether it is a downgrade.
+func printDowngradeNote(u *ui.UI, deployed, target string) bool {
+	if !isDowngrade(deployed, target) {
+		return false
+	}
+
+	u.Printf("  Note: chart %s is older than the deployed %s, so this is a downgrade (values.yaml is kept as it is)", target, deployed)
+
+	return true
 }
 
 // isDowngrade reports whether target is a lower SemVer than deployed

@@ -2,12 +2,14 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
@@ -563,7 +565,7 @@ func SyncWithOptions(cfg *config.Config, u *ui.UI, deploymentIdentifier string, 
 			return fmt.Errorf("copy local chart %s: %w", meta.ChartPath, err)
 		}
 
-		warnSkippedChartLinks(u, skipped, meta)
+		warnSkippedChartLinks(u, skipped, meta, valuesPath)
 
 		if syncHelmfile, err = writeSyncHelmfile(deploymentDir, chartCopy); err != nil {
 			return fmt.Errorf("prepare helmfile for the local chart copy: %w", err)
@@ -706,8 +708,9 @@ func recordSync(cfg *config.Config, u *ui.UI, dir string, meta *AppMeta) {
 // warnSkippedChartLinks says which symlinks the local chart copy left out
 // (dangling, or pointing outside the chart). helm would follow them, so a
 // chart that depends on such a link deploys without that file here; plain
-// helm installs it straight from the source tree instead.
-func warnSkippedChartLinks(u *ui.UI, skipped []string, meta *AppMeta) {
+// helm installs it straight from the source tree instead (with the app's
+// values.yaml, the only values layer its helmfile has).
+func warnSkippedChartLinks(u *ui.UI, skipped []string, meta *AppMeta, valuesPath string) {
 	if len(skipped) == 0 {
 		return
 	}
@@ -724,8 +727,9 @@ func warnSkippedChartLinks(u *ui.UI, skipped []string, meta *AppMeta) {
 
 	u.Warnf("The chart copy skipped %d symlink(s) that dangle or point outside the chart: %s%s.\n"+
 		"  obol app builds charts from a copy so your source tree is never written to, and doesn't follow links out of it.\n"+
-		"  If the chart needs those files, install it with plain helm instead: obol helm upgrade --install %s %s -n %s --create-namespace",
-		len(skipped), strings.Join(list, ", "), more, meta.Release, meta.ChartPath, meta.Namespace)
+		"  If the chart needs those files, install it with plain helm instead, with this app's values: obol helm upgrade --install %s %s -n %s --create-namespace -f %s\n"+
+		"  obol app then sees the release as changed outside it: obol app sync refuses it, and --force would redeploy from the copy without those files.",
+		len(skipped), strings.Join(list, ", "), more, meta.Release, meta.ChartPath, meta.Namespace, valuesPath)
 }
 
 // unstickWait is how long a sync lets the StatefulSet controller roll pods
@@ -762,10 +766,17 @@ type AppListEntry struct {
 	Version string `json:"version,omitempty"`
 	// Source is local, repo, url or oci.
 	Source string `json:"source,omitempty"`
+	// DeployedVersion is the chart version helm reports for the release
+	// (local charts only; best-effort: the version obol app last synced
+	// when the cluster can't be asked quickly; empty when not deployed).
+	DeployedVersion string `json:"deployed_version,omitempty"`
 	// Path is a local chart's absolute path.
 	Path string `json:"path,omitempty"`
 	// Error says why the deployment or its local chart can't be read.
 	Error string `json:"error,omitempty"`
+
+	// syncedVersion is obol-app.yaml's syncedChartVersion.
+	syncedVersion string
 }
 
 // chartSourceOf classifies a helmfile chart field.
@@ -803,6 +814,7 @@ func listEntry(dir, appName, id string) AppListEntry {
 	}
 
 	e.Release, e.Namespace, e.Chart = meta.Release, meta.Namespace, meta.ChartName
+	e.syncedVersion = meta.SyncedChartVersion
 
 	if meta.Local() {
 		e.Source, e.Path = ChartSourceLocal, meta.ChartPath
@@ -817,6 +829,68 @@ func listEntry(dir, appName, id string) AppListEntry {
 	}
 
 	return e
+}
+
+// listHelmTimeout bounds the helm queries behind app list (all of them
+// together), so list stays quick when the cluster is down or slow.
+var listHelmTimeout = 3 * time.Second
+
+// fillDeployedVersions sets DeployedVersion on local-chart entries: what
+// helm reports (one `helm history --max 1` per release, concurrently,
+// under listHelmTimeout), else the version obol app last synced. A local
+// chart's source may have moved on since (its Chart.yaml is Version).
+func fillDeployedVersions(cfg *config.Config, entries []AppListEntry) {
+	var local []int
+
+	for i, e := range entries {
+		if e.Source == ChartSourceLocal && e.Error == "" && e.Release != "" {
+			local = append(local, i)
+		}
+	}
+
+	if len(local) == 0 {
+		return
+	}
+
+	if !clusterConfigured(cfg) {
+		for _, i := range local {
+			entries[i].DeployedVersion = entries[i].syncedVersion
+		}
+
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), listHelmTimeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+
+	for _, i := range local {
+		wg.Go(func() {
+			e := &entries[i]
+
+			live, err := liveReleaseContext(ctx, cfg, e.Namespace, e.Release)
+
+			switch {
+			case err != nil:
+				e.DeployedVersion = e.syncedVersion // couldn't ask in time
+			case live != nil:
+				e.DeployedVersion = firstNonEmpty(live.ChartVersion, e.syncedVersion)
+			}
+		})
+	}
+
+	wg.Wait()
+}
+
+// sourceNow is ", source now X" when a local chart's source version is
+// not the deployed one.
+func sourceNow(e AppListEntry) string {
+	if e.DeployedVersion == "" || e.Version == "" || e.DeployedVersion == e.Version {
+		return ""
+	}
+
+	return ", source now " + e.Version
 }
 
 // List displays installed applications
@@ -840,6 +914,8 @@ func List(cfg *config.Config, u *ui.UI, opts ListOptions) error {
 
 		entries = append(entries, listEntry(deploymentDirFor(cfg, appName, id), appName, id))
 	}
+
+	fillDeployedVersions(cfg, entries)
 
 	if u.IsJSON() {
 		if entries == nil {
@@ -883,7 +959,12 @@ func List(cfg *config.Config, u *ui.UI, opts ListOptions) error {
 				u.Detail("    Chart", e.ChartRef)
 			}
 
-			u.Detail("    Version", e.Version)
+			if e.Source == ChartSourceLocal && e.DeployedVersion != "" {
+				u.Detail("    Version", e.DeployedVersion+" deployed"+sourceNow(e))
+			} else {
+				u.Detail("    Version", e.Version)
+			}
+
 			u.Detail("    Release", e.Release)
 			u.Detail("    Namespace", e.Namespace)
 
@@ -893,7 +974,7 @@ func List(cfg *config.Config, u *ui.UI, opts ListOptions) error {
 
 			u.Blank()
 		case e.Source == ChartSourceLocal:
-			u.Printf("  %s/%s (chart: %s %s (local: %s))", e.App, e.ID, e.Chart, e.Version, e.Path)
+			u.Printf("  %s/%s (chart: %s %s (local: %s%s))", e.App, e.ID, e.Chart, firstNonEmpty(e.DeployedVersion, e.Version), e.Path, sourceNow(e))
 		default:
 			u.Printf("  %s/%s (chart: %s, version: %s)", e.App, e.ID, e.ChartRef, e.Version)
 		}

@@ -49,8 +49,9 @@ func canDrawLive(u *ui.UI) bool {
 // liveFrame redraws a frame in place: cursor up over the previous frame,
 // clear to the end of the screen, print. A frame taller than the
 // terminal can't be redrawn (rows that scrolled off are out of reach), so
-// once one doesn't fit the last frame is erased and nothing more is
-// drawn until finish prints the final frame once.
+// once one doesn't fit the last frame is erased, one static notice line
+// is shown, and nothing more is drawn until finish replaces the notice
+// with the final frame.
 type liveFrame struct {
 	out    io.Writer
 	width  func() int
@@ -77,6 +78,10 @@ func (l *liveFrame) erase() {
 	}
 }
 
+// overflowNotice stands in for a frame too tall to redraw, so the screen
+// isn't blank until the final frame (which erases it).
+const overflowNotice = "Checking network status (measuring data sizes)…"
+
 func (l *liveFrame) draw(frame string) {
 	if l.overflow {
 		return
@@ -86,6 +91,11 @@ func (l *liveFrame) draw(frame string) {
 	if !l.fits(lines) {
 		l.erase()
 		l.overflow = true
+
+		if w := l.width(); w <= 0 || len([]rune(overflowNotice)) < w {
+			fmt.Fprintln(l.out, ui.Paint("dim", overflowNotice))
+			l.drawn = 1
+		}
 
 		return
 	}
@@ -103,6 +113,7 @@ func (l *liveFrame) finish(frame string) {
 	}
 
 	if l.overflow {
+		l.erase() // the notice
 		fmt.Fprint(l.out, frame)
 	}
 }

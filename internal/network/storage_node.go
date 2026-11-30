@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,9 @@ import (
 
 // nodeDiskUsageTimeout bounds the one du run inside the k3d node.
 const nodeDiskUsageTimeout = 20 * time.Second
+
+// errSizeTimedOut marks a size measurement cut short by its deadline.
+var errSizeTimedOut = errors.New("size measurement timed out")
 
 // nodeDUExec runs argv in the k3d node container and returns stdout.
 // Swappable for tests.
@@ -40,8 +44,8 @@ var nodeDUExec = func(ctx context.Context, container string, argv ...string) ([]
 // k3dNodeDiskUsage measures data directories from inside the k3d node,
 // where they are readable: local-path PVC directories belong to each
 // client's uid (often 10001 or root, mode 2770), so a walk as the user
-// counts nothing. It runs one read-only `du -sk` with the paths as
-// separate arguments (no shell), mapping <DataDir>/x to /data/x, the
+// counts nothing. It runs one read-only `timeout <secs> du -sk` with the
+// paths as separate arguments (no shell), mapping <DataDir>/x to /data/x, the
 // node's mount of the data dir. Only for the k3d backend; nil otherwise.
 func k3dNodeDiskUsage(cfg *config.Config) func(ctx context.Context, dirs []string) (map[string]uint64, error) {
 	backend := "k3d"
@@ -67,7 +71,7 @@ func k3dNodeDiskUsage(cfg *config.Config) func(ctx context.Context, dirs []strin
 		container := "k3d-obol-stack-" + stackID + "-server-0"
 
 		toHost := map[string]string{}
-		argv := []string{"du", "-sk", "--"}
+		paths := []string{}
 
 		for _, dir := range dirs {
 			rel, err := filepath.Rel(cfg.DataDir, dir)
@@ -77,12 +81,12 @@ func k3dNodeDiskUsage(cfg *config.Config) func(ctx context.Context, dirs []strin
 
 			nodePath := "/data/" + filepath.ToSlash(rel)
 			toHost[nodePath] = dir
-			argv = append(argv, nodePath)
+			paths = append(paths, nodePath)
 		}
 
 		// Interactive calls get nodeDiskUsageTimeout; a caller that set a
-		// longer deadline (the detached size refresher) keeps it, so a large
-		// node can still be measured once and cached.
+		// longer deadline (the size refreshers) keeps it, so a large node
+		// can still be measured once and cached.
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) <= nodeDiskUsageTimeout {
 			var cancel context.CancelFunc
 
@@ -90,16 +94,53 @@ func k3dNodeDiskUsage(cfg *config.Config) func(ctx context.Context, dirs []strin
 			defer cancel()
 		}
 
+		// docker exec doesn't stop the process in the node when the client
+		// goes (Ctrl-C, deadline), so du is bounded in the node too:
+		// `timeout` (GNU coreutils in the k3s image) ends it at the same
+		// deadline.
+		dl, _ := ctx.Deadline()
+		secs := max(1, int(math.Ceil(time.Until(dl).Seconds())))
+
+		duArgv := append([]string{"du", "-sk", "--"}, paths...)
+		argv := append([]string{"timeout", "-k", "5", strconv.Itoa(secs)}, duArgv...) //nolint:goconst // argv of the in-node command
+
 		out, err := nodeDUExec(ctx, container, argv...)
+		if err != nil && missingExecutable(err) {
+			out, err = nodeDUExec(ctx, container, duArgv...) // a node image without timeout
+		}
+
+		if err != nil && (ctx.Err() != nil || duTimedOut(err)) {
+			err = fmt.Errorf("%w after %ds: %w", errSizeTimedOut, secs, err)
+		}
 
 		sizes := parseDUOutput(out, toHost)
 		if len(sizes) == 0 && err != nil {
 			return nil, err
 		}
 
-		// du exits non-zero if one path vanished; keep the ones it measured.
-		return sizes, nil
+		// du exits non-zero if one path vanished or time ran out; the
+		// paths it measured are kept, the error says why others are not.
+		return sizes, err
 	}
+}
+
+// duTimedOut reports the exit status `timeout` gives when it ended du
+// (124, or 137 when it had to kill it).
+func duTimedOut(err error) bool {
+	var ee *exec.ExitError
+
+	return errors.As(err, &ee) && (ee.ExitCode() == 124 || ee.ExitCode() == 137)
+}
+
+// missingExecutable reports docker exec failing because the command isn't
+// in the container (exit 126/127).
+func missingExecutable(err error) bool {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && (ee.ExitCode() == 126 || ee.ExitCode() == 127) {
+		return true
+	}
+
+	return strings.Contains(err.Error(), "executable file not found")
 }
 
 // parseDUOutput reads `du -sk` lines ("<KiB>\t<path>") into host-path

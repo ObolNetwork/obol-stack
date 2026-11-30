@@ -4,12 +4,15 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -708,5 +711,76 @@ func TestDelete_LocalAppWithMissingChart(t *testing.T) {
 				t.Errorf("expected the release/namespace removal: %+v", *calls)
 			}
 		})
+	}
+}
+
+// app list shows what helm reports as deployed for a local chart, with the
+// source's newer Chart.yaml version beside it; JSON has both.
+func TestList_LocalChartDeployedVersion(t *testing.T) {
+	env := newTestEnv(t, true)
+	chartDir := writeChartDir(t, filepath.Join(t.TempDir(), "dv-pod"), "dv-pod", "0.24.0", "")
+	chartDir, _ = filepath.EvalSymlinks(chartDir)
+	writeLocalManaged(t, env, chartDir, 6)
+	useFakeTools(t, (&releaseFake{env: env, exists: true, baseRev: 6, chart: "dv-pod-0.23.9-test"}).handle)
+
+	if err := List(env.cfg, env.u, ListOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if want := "dv-pod/hoodi (chart: dv-pod 0.23.9-test (local: " + chartDir + ", source now 0.24.0))"; !strings.Contains(env.stdout.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, env.stdout)
+	}
+
+	entries := []AppListEntry{listEntry(deploymentDirFor(env.cfg, "dv-pod", "hoodi"), "dv-pod", "hoodi")}
+	fillDeployedVersions(env.cfg, entries)
+
+	raw, _ := json.Marshal(entries[0])
+	if got := string(raw); !strings.Contains(got, `"version":"0.24.0"`) || !strings.Contains(got, `"deployed_version":"0.23.9-test"`) {
+		t.Errorf("JSON entry = %s", got)
+	}
+}
+
+// helm unreachable or slow: list doesn't wait past listHelmTimeout and
+// falls back to the version obol app last synced.
+func TestList_LocalChartHelmSlowFallsBack(t *testing.T) {
+	env := newTestEnv(t, true)
+	chartDir := writeChartDir(t, filepath.Join(t.TempDir(), "dv-pod"), "dv-pod", "0.24.0", "")
+	chartDir, _ = filepath.EvalSymlinks(chartDir)
+	dir := writeLocalManaged(t, env, chartDir, 6)
+
+	meta, err := loadAppMeta(dir, "dv-pod", "hoodi")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	meta.SyncedChartVersion = "0.23.9-test"
+	if err := saveAppMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	useFakeTools(t, func(string, string, []string, []byte) (string, error) { return "", errors.New("unexpected") })
+
+	orig, origTimeout := runToolContext, listHelmTimeout
+	t.Cleanup(func() { runToolContext, listHelmTimeout = orig, origTimeout })
+
+	listHelmTimeout = 20 * time.Millisecond
+	runToolContext = func(ctx context.Context, _ string, _, _ []string, _ []byte) ([]byte, error) {
+		<-ctx.Done() // a cluster that never answers
+
+		return nil, ctx.Err()
+	}
+
+	start := time.Now()
+
+	if err := List(env.cfg, env.u, ListOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("list waited %v", time.Since(start))
+	}
+
+	if want := "dv-pod 0.23.9-test (local: " + chartDir + ", source now 0.24.0))"; !strings.Contains(env.stdout.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, env.stdout)
 	}
 }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -25,6 +26,18 @@ var chartVersionTailRE = regexp.MustCompile(`-(v?\d+\.\d+\.\d+[^\s]*)$`)
 // does not exist.
 func liveRelease(cfg *config.Config, namespace, release string) (*releaseState, error) {
 	out, err := helmCluster(cfg, "history", release, "-n", namespace, "--max", "1", "-o", "json")
+
+	return parseReleaseHistory(out, err)
+}
+
+// liveReleaseContext is liveRelease bounded by ctx (best-effort callers).
+func liveReleaseContext(ctx context.Context, cfg *config.Config, namespace, release string) (*releaseState, error) {
+	out, err := helmClusterContext(ctx, cfg, "history", release, "-n", namespace, "--max", "1", "-o", "json")
+
+	return parseReleaseHistory(out, err)
+}
+
+func parseReleaseHistory(out []byte, err error) (*releaseState, error) {
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return nil, nil //nolint:nilnil // nil state = no such release

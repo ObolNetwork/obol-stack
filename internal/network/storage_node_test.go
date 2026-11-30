@@ -3,7 +3,9 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -112,7 +114,8 @@ func TestK3dNodeDiskUsage(t *testing.T) {
 		t.Errorf("container %q", gotContainer)
 	}
 
-	if want := []string{"du", "-sk", "--", "/data/ethereum-hoodi/execution-reth-hoodi", "/data/ethereum-hoodi/consensus-silver-hoodi"}; !slices.Equal(gotArgv, want) {
+	// Bounded in the node too (Ctrl-C doesn't stop a docker exec'd du).
+	if want := []string{"timeout", "-k", "5", "20", "du", "-sk", "--", "/data/ethereum-hoodi/execution-reth-hoodi", "/data/ethereum-hoodi/consensus-silver-hoodi"}; !slices.Equal(gotArgv, want) {
 		t.Errorf("argv %q, want %q", gotArgv, want)
 	}
 
@@ -170,5 +173,85 @@ func TestK3dNodeDiskUsage_DeadlineBounds(t *testing.T) {
 	_, _ = du(ctx, []string{dir})
 	if left <= nodeDiskUsageTimeout {
 		t.Errorf("refresher deadline clamped to %v", left)
+	}
+}
+
+// The in-node timeout follows the caller's deadline: the refreshers' long
+// bound, not the interactive 20s.
+func TestK3dNodeDiskUsage_InNodeTimeoutFollowsDeadline(t *testing.T) {
+	cfgDir, dataDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, ".stack-id"), []byte("fancy-fox\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := nodeDUExec
+	t.Cleanup(func() { nodeDUExec = orig })
+
+	var gotArgv []string
+
+	nodeDUExec = func(_ context.Context, _ string, argv ...string) ([]byte, error) {
+		gotArgv = argv
+		return nil, nil
+	}
+
+	du := k3dNodeDiskUsage(&config.Config{ConfigDir: cfgDir, DataDir: dataDir})
+
+	ctx, cancel := context.WithTimeout(context.Background(), SizeRefreshBound)
+	defer cancel()
+
+	_, _ = du(ctx, []string{filepath.Join(dataDir, "ethereum-hoodi", "execution-reth-hoodi")})
+
+	if want := []string{"timeout", "-k", "5", "900", "du", "-sk", "--", "/data/ethereum-hoodi/execution-reth-hoodi"}; !slices.Equal(gotArgv, want) {
+		t.Errorf("argv %q, want %q", gotArgv, want)
+	}
+}
+
+// A timeout (exit 124 from timeout, or the deadline) is reported as such,
+// with the paths du finished; a node without timeout falls back to bare du.
+func TestK3dNodeDiskUsage_TimeoutAndFallback(t *testing.T) {
+	cfgDir, dataDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, ".stack-id"), []byte("fancy-fox\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := nodeDUExec
+	t.Cleanup(func() { nodeDUExec = orig })
+
+	exitErr := func(code int) error {
+		err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+		if err == nil {
+			t.Fatalf("exit %d: no error", code)
+		}
+
+		return err
+	}
+
+	du := k3dNodeDiskUsage(&config.Config{ConfigDir: cfgDir, DataDir: dataDir})
+	exe := filepath.Join(dataDir, "ethereum-hoodi", "execution-reth-hoodi")
+	cons := filepath.Join(dataDir, "ethereum-hoodi", "consensus-silver-hoodi")
+
+	nodeDUExec = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("1\t/data/ethereum-hoodi/consensus-silver-hoodi\n"), exitErr(124)
+	}
+
+	sizes, err := du(context.Background(), []string{exe, cons})
+	if !errors.Is(err, errSizeTimedOut) || sizes[cons] != 1024 || len(sizes) != 1 {
+		t.Fatalf("timeout: sizes %v, err %v", sizes, err)
+	}
+
+	var calls [][]string
+
+	nodeDUExec = func(_ context.Context, _ string, argv ...string) ([]byte, error) {
+		calls = append(calls, argv)
+		if argv[0] == "timeout" {
+			return nil, exitErr(127)
+		}
+
+		return []byte("2\t/data/ethereum-hoodi/execution-reth-hoodi\n"), nil
+	}
+
+	sizes, err = du(context.Background(), []string{exe})
+	if err != nil || sizes[exe] != 2048 || len(calls) != 2 || calls[1][0] != "du" {
+		t.Fatalf("fallback: sizes %v, err %v, calls %q", sizes, err, calls)
 	}
 }

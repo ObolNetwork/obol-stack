@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -22,8 +23,17 @@ type toolRunner func(name string, args, env []string, stdin []byte) ([]byte, err
 // through. Tests replace it with a fake so nothing touches a real cluster.
 var runTool toolRunner = execTool
 
+// runToolContext is runTool for callers that must not wait long (app list
+// asks helm best-effort): the process is killed when ctx ends. Tests that
+// fake runTool fake this too (useFakeTools).
+var runToolContext = execToolContext
+
 func execTool(name string, args, env []string, stdin []byte) ([]byte, error) {
-	cmd := exec.Command(name, args...)
+	return execToolContext(context.Background(), name, args, env, stdin)
+}
+
+func execToolContext(ctx context.Context, name string, args, env []string, stdin []byte) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), env...)
 
 	if stdin != nil {
@@ -79,6 +89,15 @@ func helmCluster(cfg *config.Config, args ...string) ([]byte, error) {
 	}
 
 	return runTool(cfg.ToolPath("helm"), args, []string{"KUBECONFIG=" + stackKubeconfig(cfg)}, nil)
+}
+
+// helmClusterContext is helmCluster bounded by ctx.
+func helmClusterContext(ctx context.Context, cfg *config.Config, args ...string) ([]byte, error) {
+	if !clusterConfigured(cfg) {
+		return nil, errNoCluster
+	}
+
+	return runToolContext(ctx, cfg.ToolPath("helm"), args, []string{"KUBECONFIG=" + stackKubeconfig(cfg)}, nil)
 }
 
 // helmLocal runs a helm command that needs no cluster (repo list, show,

@@ -99,7 +99,7 @@ func printDoctor(u *ui.UI, results []doctor.Result, sum doctor.Summary, fixed bo
 			u.Bold(group)
 		}
 
-		fix := ""
+		fix := r.Hint
 		if r.Status == doctor.StatusWarn || r.Status == doctor.StatusFail {
 			fix = r.Fix
 		}

@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -33,6 +34,12 @@ type StorageStatus struct {
 	Pending bool `json:"-"`
 	// Refreshing: Stale sizes shown while a new measurement runs.
 	Refreshing bool `json:"-"`
+	// RefreshFailed says why the last measurement didn't give a complete
+	// size ("timed out" or "incomplete") when the sizes shown are older or
+	// partial; it is retried after a short backoff.
+	RefreshFailed string `json:"-"`
+	// timedOut: this measurement was cut short by its deadline.
+	timedOut bool
 }
 
 // MarshalJSON writes a size that could not be read at all (partial, and
@@ -71,6 +78,27 @@ type sizeState struct {
 	last *StorageStatus
 	// running is closed when the in-flight measurement ends.
 	running chan struct{}
+	// failures counts measurements in a row that were partial or failed;
+	// failedAt and failReason describe the last one.
+	failures   int
+	failedAt   time.Time
+	failReason string
+}
+
+// sizeRetryBackoff is the first wait before re-running a measurement that
+// failed or came back partial; it doubles per failure up to the
+// freshness TTL.
+const sizeRetryBackoff = 15 * time.Second
+
+func (p *NodeProber) retryAfter(failures int) time.Duration {
+	ttl := p.sizeTTL()
+
+	d := sizeRetryBackoff
+	for i := 1; i < failures && d < ttl; i++ {
+		d *= 2
+	}
+
+	return min(d, ttl)
 }
 
 func (p *NodeProber) sizeTTL() time.Duration {
@@ -122,7 +150,11 @@ func fromSample(base StorageStatus, s SizeSample, stale bool) *StorageStatus {
 // TTL (in-process or the on-disk SizeCache) when there is one; otherwise
 // one measurement per namespace runs (single-flight) and:
 //   - SizeBackground (--watch): an older value is returned at once, marked
-//     stale, and the measurement finishes in the background;
+//     stale, and the measurement finishes in the background, bounded by
+//     SizeRefreshBound rather than the interactive du cap (a cold du of a
+//     large node takes longer). Only the very first measurement of a
+//     namespace, with nothing to show yet, is waited for (interactive cap);
+//     after it failed, ticks show what is known while a long one runs;
 //   - SizeStaleWait > 0 (one-shot on a terminal): an older value is shown
 //     and the measurement is waited for up to that long;
 //   - otherwise the measurement is waited for (bounded by its own
@@ -159,12 +191,16 @@ func (p *NodeProber) storage(ctx context.Context, d Deployment, publish func(*St
 		return fromSample(base, *good, false)
 	}
 
-	// A measurement that came back partial within the TTL is not retried
-	// (a --watch tick must not re-run a failing du every few seconds).
-	if e.running == nil && e.last != nil && e.last.MeasuredAt != nil && p.fresh(*e.last.MeasuredAt, now) {
+	// A measurement that failed or came back partial is retried only
+	// after a backoff (a --watch tick must not re-run a failing du every
+	// few seconds).
+	if e.running == nil && e.failures > 0 && now.Sub(e.failedAt) < p.retryAfter(e.failures) {
 		p.sizeMu.Unlock()
 		return p.settled(base, d.Namespace, root)
 	}
+
+	// --watch: no tick waits for a refresh once something was shown.
+	background := p.SizeBackground && (good != nil || e.failures > 0)
 
 	done := e.running
 	if done == nil {
@@ -176,9 +212,25 @@ func (p *NodeProber) storage(ctx context.Context, d Deployment, publish func(*St
 			mctx = p.sessionCtx // outlives the tick that started it
 		}
 
-		go p.measure(mctx, d.Namespace, root, done)
+		go func() {
+			bounded, cancel := mctx, context.CancelFunc(func() {})
+			if background {
+				// du keeps a deadline longer than its interactive cap.
+				bounded, cancel = context.WithTimeout(mctx, SizeRefreshBound)
+			}
+			defer cancel()
+
+			p.measure(bounded, d.Namespace, root, done)
+		}()
 	}
 	p.sizeMu.Unlock()
+
+	if background && good == nil {
+		st := p.settled(base, d.Namespace, root)
+		st.Refreshing, st.RefreshFailed = true, ""
+
+		return st
+	}
 
 	if good != nil {
 		stale := fromSample(base, *good, true)
@@ -228,15 +280,26 @@ func (p *NodeProber) settled(base StorageStatus, namespace, root string) *Storag
 	p.sizeMu.Lock()
 	e := p.sizeEntry(namespace, root, now)
 	good, last := e.good, e.last
+
+	failed := ""
+	if e.running == nil && e.failures > 0 {
+		failed = e.failReason
+	}
 	p.sizeMu.Unlock()
 
 	switch {
 	case good != nil:
-		return fromSample(base, *good, !p.fresh(good.MeasuredAt, now))
+		out := fromSample(base, *good, !p.fresh(good.MeasuredAt, now))
+		if out.Stale {
+			out.RefreshFailed = failed
+		}
+
+		return out
 	case last != nil:
 		out := base
 		out.ExecutionBytes, out.ConsensusBytes = last.ExecutionBytes, last.ConsensusBytes
 		out.Partial, out.MeasuredAt = last.Partial, last.MeasuredAt
+		out.RefreshFailed = failed
 
 		return &out
 	default:
@@ -249,7 +312,8 @@ func (p *NodeProber) settled(base StorageStatus, namespace, root string) *Storag
 
 // measure runs one measurement of root and records it: a complete one
 // replaces the good sample (and is written to the disk cache); a partial
-// one never overwrites a good sample.
+// one never overwrites a good sample, and is counted as a failure (retried
+// after a backoff).
 func (p *NodeProber) measure(ctx context.Context, namespace, root string, done chan struct{}) {
 	st := p.measureDirs(ctx, root)
 	at := p.now()
@@ -265,6 +329,15 @@ func (p *NodeProber) measure(ctx context.Context, namespace, root string, done c
 		e.last = st
 		if sample != nil {
 			e.good = sample
+			e.failures, e.failReason = 0, ""
+		} else {
+			e.failures++
+			e.failedAt = at
+			e.failReason = "incomplete"
+
+			if st.timedOut {
+				e.failReason = "timed out"
+			}
 		}
 
 		e.running = nil
@@ -346,19 +419,23 @@ func (p *NodeProber) measureDirs(ctx context.Context, root string) *StorageStatu
 	// The PVC dirs belong to the clients' uids, so the walk above usually
 	// can't read them. Measure those from inside the node instead.
 	if len(unread) > 0 && p.NodeDiskUsage != nil {
-		if measured, err := p.NodeDiskUsage(outer, unread); err == nil {
-			still := unread[:0]
-
-			for _, dir := range unread {
-				if n, ok := measured[dir]; ok {
-					sizes[dir] = n
-				} else {
-					still = append(still, dir)
-				}
-			}
-
-			unread = still
+		measured, err := p.NodeDiskUsage(outer, unread)
+		if err != nil && (errors.Is(err, errSizeTimedOut) || errors.Is(err, context.DeadlineExceeded)) {
+			st.timedOut = true
 		}
+
+		// Keep what it measured even when it failed for other paths.
+		still := unread[:0]
+
+		for _, dir := range unread {
+			if n, ok := measured[dir]; ok {
+				sizes[dir] = n
+			} else {
+				still = append(still, dir)
+			}
+		}
+
+		unread = still
 	}
 
 	st.Partial = len(unread) > 0

@@ -343,8 +343,12 @@ func TestRun_GatesClusterChecksAndRepairs(t *testing.T) {
 }
 
 func TestOllamaBind(t *testing.T) {
-	origGOOS, origDocker0, origHas := ollamaGOOS, ollamaDocker0IP, ollamaHostHasIP
-	t.Cleanup(func() { ollamaGOOS, ollamaDocker0IP, ollamaHostHasIP = origGOOS, origDocker0, origHas })
+	origGOOS, origDocker0, origHas, origEnv := ollamaGOOS, ollamaDocker0IP, ollamaHostHasIP, ollamaGetenv
+	t.Cleanup(func() {
+		ollamaGOOS, ollamaDocker0IP, ollamaHostHasIP, ollamaGetenv = origGOOS, origDocker0, origHas, origEnv
+	})
+
+	ollamaGetenv = func(string) string { return "172.17.0.1:11434" }
 
 	ollamaDocker0IP = func() (string, error) { return "", errors.New("no docker0") }
 	ollamaHostHasIP = func(ip string) bool { return ip != "10.99.0.1" }
@@ -393,5 +397,28 @@ func TestOllamaBind(t *testing.T) {
 				t.Errorf("got %s %q, want %s containing %q", r.Status, r.Message, tc.status, tc.want)
 			}
 		})
+	}
+}
+
+// On the bridge, without OLLAMA_HOST in this shell: still OK, plus a hint
+// with the export the ollama CLI needs (obol itself finds the bridge).
+func TestOllamaBind_HintWithoutOllamaHost(t *testing.T) {
+	origGOOS, origEnv := ollamaGOOS, ollamaGetenv
+	t.Cleanup(func() { ollamaGOOS, ollamaGetenv = origGOOS, origEnv })
+
+	ollamaGOOS = "linux"
+	e := fakeEnv(t, map[string]string{"ss -Hltn": "LISTEN 0 4096 172.17.0.1:11434 0.0.0.0:*\n", "docker network inspect bridge": "172.17.0.1 \n"})
+
+	for env, wantHint := range map[string]bool{"": true, "172.17.0.1:11434": false} {
+		ollamaGetenv = func(string) string { return env }
+
+		r, decided := ollamaBind(context.Background(), e, "1 model(s) pulled")
+		if !decided || r.Status != StatusOK {
+			t.Fatalf("OLLAMA_HOST=%q: %+v", env, r)
+		}
+
+		if got := r.Hint != ""; got != wantHint || (wantHint && !strings.Contains(r.Hint, "export OLLAMA_HOST=172.17.0.1:11434")) {
+			t.Errorf("OLLAMA_HOST=%q: hint %q", env, r.Hint)
+		}
 	}
 }

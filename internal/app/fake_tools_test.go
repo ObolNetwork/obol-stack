@@ -2,9 +2,11 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
@@ -29,7 +31,12 @@ func useFakeTools(t *testing.T, h fakeHandler) *[]fakeCall {
 	calls := &[]fakeCall{}
 	orig := runTool
 
+	var mu sync.Mutex // app list asks helm concurrently
+
 	runTool = func(name string, args, env []string, stdin []byte) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
 		tool := filepath.Base(name)
 		joined := strings.Join(args, " ")
 		*calls = append(*calls, fakeCall{tool: tool, args: joined, stdin: stdin})
@@ -39,7 +46,12 @@ func useFakeTools(t *testing.T, h fakeHandler) *[]fakeCall {
 		return []byte(out), err
 	}
 
-	t.Cleanup(func() { runTool = orig })
+	origCtx := runToolContext
+	runToolContext = func(_ context.Context, name string, args, env []string, stdin []byte) ([]byte, error) {
+		return runTool(name, args, env, stdin)
+	}
+
+	t.Cleanup(func() { runTool, runToolContext = orig, origCtx })
 
 	return calls
 }
