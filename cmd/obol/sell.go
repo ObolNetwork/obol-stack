@@ -867,6 +867,9 @@ gateway overwrites the model field of every buyer request with it.`,
 				healthPath = defaulted
 				u.Dim(fmt.Sprintf("  --upstream %s: no usable /health, defaulting --health-path to %q", upstreamSvc, healthPath))
 			}
+			if err := monetizeapi.ValidateHTTPUpstream(ns, upstreamSvc, int64(cmd.Int("port")), healthPath); err != nil {
+				return err
+			}
 			spec := map[string]any{
 				"type": "http",
 				"upstream": map[string]any{

@@ -686,9 +686,13 @@ spec:
                   healthPath:
                     default: /health
                     description: HTTP path used for health probes against the upstream.
+                    maxLength: 256
+                    pattern: ^/[A-Za-z0-9/_.-]*$
                     type: string
                   namespace:
-                    description: Namespace of the upstream Service.
+                    description: Namespace of the upstream Service (must equal metadata.namespace).
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
                   port:
                     default: 11434
@@ -699,6 +703,8 @@ spec:
                     type: integer
                   service:
                     description: Kubernetes Service name.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
                 required:
                 - namespace

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"sort"
@@ -152,10 +154,15 @@ func New(cfg *rest.Config) (*Controller, error) {
 		identityQueue:             workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
 		purchaseQueue:             workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
 		agentQueue:                workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
-		httpClient:                &http.Client{Timeout: 3 * time.Second},
-		registrationRPCBase:       getenvDefault("ERC8004_RPC_BASE", erc8004.DefaultRPCBase),
-		baseURLOverride:           strings.TrimRight(os.Getenv("AGENT_BASE_URL"), "/"),
-		defaultBaseURL:            fallbackLocalBaseURL,
+		httpClient: &http.Client{
+			Timeout: 3 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		registrationRPCBase: getenvDefault("ERC8004_RPC_BASE", erc8004.DefaultRPCBase),
+		baseURLOverride:     strings.TrimRight(os.Getenv("AGENT_BASE_URL"), "/"),
+		defaultBaseURL:      fallbackLocalBaseURL,
 	}
 
 	offerInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -524,7 +531,16 @@ func (c *Controller) reconcileOffer(ctx context.Context, key string) error {
 		return err
 	}
 
-	if root := monetizeapi.ReservedPathConflict(offer.EffectivePath()); root != "" {
+	if statusConditionReason(status, "UpstreamHealthy") == "ForbiddenUpstream" {
+		msg := statusConditionMessage(status, "UpstreamHealthy")
+		log.Printf("serviceoffer-controller: %s/%s forbidden upstream: %s", offer.Namespace, offer.Name, msg)
+		if err := c.deleteRouteChildren(ctx, offer); err != nil {
+			return err
+		}
+		setCondition(&status, "Draining", "False", "Active", "Offer is active")
+		setCondition(&status, "PaymentGateReady", "False", "ForbiddenUpstream", msg)
+		setCondition(&status, "RoutePublished", "False", "ForbiddenUpstream", msg)
+	} else if root := monetizeapi.ReservedPathConflict(offer.EffectivePath()); root != "" {
 		// Reserved shared-origin surface (discovery docs, /rpc, /.well-known,
 		// the storefront root): publishing would shadow platform routes.
 		// Same teardown + no-route treatment as an offer-vs-offer conflict.
@@ -747,6 +763,16 @@ func (c *Controller) reconcileModel(status *monetizeapi.ServiceOfferStatus, offe
 }
 
 func (c *Controller) reconcileUpstream(ctx context.Context, status *monetizeapi.ServiceOfferStatus, offer *monetizeapi.ServiceOffer) (bool, error) {
+	if !offer.IsAgent() {
+		if err := monetizeapi.ValidateUpstreamTarget(offer); err != nil {
+			setCondition(status, "UpstreamHealthy", "False", "ForbiddenUpstream", err.Error())
+			return false, nil
+		}
+	} else if blocked, why := monetizeapi.IsForbiddenSellNamespace(offer.Namespace); blocked {
+		setCondition(status, "UpstreamHealthy", "False", "ForbiddenUpstream", fmt.Sprintf("namespace %q cannot publish ServiceOffers: %s", offer.Namespace, why))
+		return false, nil
+	}
+
 	_, err := c.services.Namespace(offer.EffectiveNamespace()).Get(ctx, offer.Spec.Upstream.Service, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		setCondition(status, "UpstreamHealthy", "False", "MissingService", "Upstream Service does not exist")
@@ -756,16 +782,18 @@ func (c *Controller) reconcileUpstream(ctx context.Context, status *monetizeapi.
 		return false, err
 	}
 
-	healthURL := fmt.Sprintf("http://%s.%s.svc.cluster.local:%d%s",
-		offer.Spec.Upstream.Service,
-		offer.EffectiveNamespace(),
-		offer.EffectivePort(),
-		offer.EffectiveHealthPath(),
-	)
+	hp := offer.EffectiveHealthPath()
+	pathPart, rawQuery, _ := strings.Cut(hp, "?")
+	probeURL := url.URL{
+		Scheme:   httpSchemeName,
+		Host:     fmt.Sprintf("%s.%s.svc.cluster.local:%d", offer.Spec.Upstream.Service, offer.EffectiveNamespace(), offer.EffectivePort()),
+		Path:     pathPart,
+		RawQuery: rawQuery,
+	}
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	request, err := http.NewRequestWithContext(healthCtx, http.MethodGet, healthURL, nil)
+	request, err := http.NewRequestWithContext(healthCtx, http.MethodGet, probeURL.String(), nil)
 	if err != nil {
 		return false, err
 	}
@@ -775,6 +803,7 @@ func (c *Controller) reconcileUpstream(ctx context.Context, status *monetizeapi.
 		return false, nil
 	}
 	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 
 	// Require a 2xx health response. Treating any <500 (including 404) as
 	// healthy left agents with a wrong healthPath (or a never-started API)

@@ -110,6 +110,10 @@ func routesFromStore(offerItems, secretItems []any) ([]RouteRule, error) {
 		if offer.DrainExpired(time.Now()) || !offerConditionTrue(offer.Status, "RoutePublished") {
 			continue
 		}
+		if err := monetizeapi.ValidateUpstreamTarget(&offer); err != nil {
+			log.Printf("x402: skipping ServiceOffer %s/%s with forbidden upstream: %v", offer.Namespace, offer.Name, err)
+			continue
+		}
 
 		upstreamAuth := litellmAuthByNamespace[offer.EffectiveNamespace()]
 		if offer.IsAgent() {
@@ -117,7 +121,8 @@ func routesFromStore(offerItems, secretItems []any) ([]RouteRule, error) {
 		}
 		rules, err := routeRulesFromOffer(&offer, upstreamAuth)
 		if err != nil {
-			return nil, err
+			log.Printf("x402: skipping invalid ServiceOffer %s/%s: %v", offer.Namespace, offer.Name, err)
+			continue
 		}
 		routes = append(routes, rules...)
 	}
@@ -239,6 +244,10 @@ func joinRoutePattern(offerPath, routePath string) string {
 }
 
 func routeRuleFromOffer(offer *monetizeapi.ServiceOffer, upstreamAuth string) (RouteRule, error) {
+	if err := monetizeapi.ValidateUpstreamTarget(offer); err != nil {
+		return RouteRule{}, err
+	}
+
 	// Build one RoutePayment per accepted payment option. EffectivePayments
 	// returns the multi-payment list when present, else a one-element slice
 	// from spec.payment — so single- and multi-payment offers share this path.
@@ -258,10 +267,13 @@ func routeRuleFromOffer(offer *monetizeapi.ServiceOffer, upstreamAuth string) (R
 
 	// Agent-type offers derive their upstream URL from the controller's
 	// resolved view (ServiceOffer.status.agentResolution), which the
-	// reconciler populates after looking up the referenced Agent CR. The
-	// non-agent path keeps the existing spec-based synthesis.
+	// reconciler populates after looking up the referenced Agent CR. Never
+	// fall through to spec.upstream when agentResolution is absent.
 	upstreamURL := ""
-	if offer.IsAgent() && offer.Status.AgentResolution != nil && offer.Status.AgentResolution.Endpoint != "" {
+	if offer.IsAgent() {
+		if offer.Status.AgentResolution == nil || offer.Status.AgentResolution.Endpoint == "" {
+			return RouteRule{}, fmt.Errorf("agent offer %s/%s has no resolved endpoint", offer.Namespace, offer.Name)
+		}
 		upstreamURL = offer.Status.AgentResolution.Endpoint
 	} else {
 		upstreamURL = fmt.Sprintf("http://%s.%s.svc.cluster.local:%d",

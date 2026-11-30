@@ -43,10 +43,20 @@ export function buildServiceOfferBody(req: CreateServiceOfferRequest) {
     };
   }
 
+  const effectiveUpstream = req.upstream ?? 'litellm';
   if (offerType === 'inference' && req.model) {
     spec.model = {
       name: req.model,
       runtime: req.modelRuntime ?? 'ollama',
+    };
+  } else if (
+    offerType === 'http' &&
+    effectiveUpstream.toLowerCase() === 'litellm' &&
+    req.model
+  ) {
+    spec.model = {
+      name: req.model,
+      runtime: req.modelRuntime ?? 'litellm',
     };
   }
 

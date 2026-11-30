@@ -408,6 +408,18 @@ def cmd_status(ns, name, token, ssl_ctx):
 
 def cmd_create(args, token, default_ns, ssl_ctx):
     namespace = args.namespace or default_ns
+    # The controller refuses offers in operator namespaces (hermes-*) and
+    # offers whose upstream lives in another namespace, so the agent's own
+    # namespace is never a usable default: the offer must sit next to its
+    # upstream Service (e.g. --namespace llm for litellm/ollama).
+    if namespace.startswith("hermes-"):
+        print(
+            f"Error: offers cannot live in the operator namespace {namespace}. "
+            "Pass --namespace <the upstream Service's namespace> (e.g. --namespace llm "
+            "for litellm or ollama); the offer and its upstream must share a namespace.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     price = {}
     if args.per_request:
         price["perRequest"] = args.per_request
@@ -566,7 +578,7 @@ def main():
     create_parser.add_argument("--model", help="Model name")
     create_parser.add_argument("--runtime", default="ollama", help="Model runtime")
     create_parser.add_argument("--upstream", required=True, help="Upstream service name")
-    create_parser.add_argument("--namespace", help="Target namespace")
+    create_parser.add_argument("--namespace", help="Namespace of the upstream Service; the offer is created there too (e.g. llm)")
     create_parser.add_argument("--port", type=int, default=11434, help="Upstream port")
     create_parser.add_argument("--health-path", default="/health", help="Upstream health path")
     create_parser.add_argument("--per-request", help="Per-request price in USDC")

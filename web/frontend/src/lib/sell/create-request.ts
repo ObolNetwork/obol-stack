@@ -14,8 +14,8 @@ export const DNS1123_LABEL = '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$';
 export const EVM_ADDRESS = '^0x[0-9a-fA-F]{40}$';
 /** Positive decimal string; zero is rejected separately. */
 export const DECIMAL = '^(0|[1-9][0-9]{0,17})(\\.[0-9]{1,18})?$';
-/** Absolute URL path: leading slash, unreserved + sub-delim chars only. */
-export const HEALTH_PATH = "^/[A-Za-z0-9\\-._~!$&'()*+,;=:@/%]{0,255}$";
+/** Absolute URL path: leading slash, clean path characters only (no '?', '@', '..', or '//'). */
+export const HEALTH_PATH = '^/[A-Za-z0-9/_.-]{0,255}$';
 /** Model ids such as `qwen3.5:4b`, `openai/gpt-4o`, `llama-3.1-8b@q4`. */
 export const MODEL_ID = '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,252}$';
 
@@ -137,6 +137,19 @@ export function parseCreateSellRequest(body: unknown): CreateSellParseResult {
       ok: false,
       error: `Invalid pricePerRequest: ${FIELD_HINTS.pricePerRequest}`,
     };
+  }
+  if (value.healthPath) {
+    const [pathPart] = value.healthPath.split('?', 1);
+    if (
+      value.healthPath.startsWith('//') ||
+      pathPart.includes('//') ||
+      pathPart.split('/').some(seg => seg === '.' || seg === '..')
+    ) {
+      return {
+        ok: false,
+        error: `Invalid healthPath: ${FIELD_HINTS.healthPath}`,
+      };
+    }
   }
   return { ok: true, value };
 }

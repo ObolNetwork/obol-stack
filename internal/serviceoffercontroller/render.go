@@ -59,6 +59,20 @@ const (
 // UID/GID 1000 is the canonical non-root user available in the busybox
 // image used by both Deployments. fsGroup keeps the projected ConfigMap
 // volumes readable by the httpd process.
+const (
+	automountSATokenKey   = "automountServiceAccountToken"
+	securityContextKey    = "securityContext"
+	seccompProfileKey     = "seccompProfile"
+	seccompRuntimeDefault = "RuntimeDefault"
+	runAsNonRootKey       = "runAsNonRoot"
+	fsGroupKey            = "fsGroup"
+	runAsUserKey          = "runAsUser"
+	runAsGroupKey         = "runAsGroup"
+	appLabelKey           = "app"
+	x402VerifierAppName   = "x402-verifier"
+	httpSchemeName        = "http"
+)
+
 func restrictedPodSecurityContext() map[string]any {
 	return map[string]any{
 		"runAsNonRoot": true,
@@ -1268,6 +1282,24 @@ func isConditionTrue(status monetizeapi.ServiceOfferStatus, conditionType string
 		}
 	}
 	return false
+}
+
+func statusConditionReason(status monetizeapi.ServiceOfferStatus, conditionType string) string {
+	for _, condition := range status.Conditions {
+		if condition.Type == conditionType {
+			return condition.Reason
+		}
+	}
+	return ""
+}
+
+func statusConditionMessage(status monetizeapi.ServiceOfferStatus, conditionType string) string {
+	for _, condition := range status.Conditions {
+		if condition.Type == conditionType {
+			return condition.Message
+		}
+	}
+	return ""
 }
 
 func serviceDefWithDrain(offer *monetizeapi.ServiceOffer, svc erc8004.ServiceDef) erc8004.ServiceDef {
