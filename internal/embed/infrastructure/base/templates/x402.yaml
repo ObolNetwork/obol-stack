@@ -543,6 +543,7 @@ spec:
       labels:
         app: job-broker
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

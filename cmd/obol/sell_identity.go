@@ -401,7 +401,7 @@ was registered before AgentIdentity existed.`,
 			}
 			defer pf.Stop()
 
-			signer := erc8004.NewRemoteSigner(fmt.Sprintf("http://localhost:%d", pf.localPort))
+			signer := erc8004.NewRemoteSignerWithToken(fmt.Sprintf("http://localhost:%d", pf.localPort), pf.authToken)
 			signerAddr, err := signer.GetAddress(ctx)
 			if err != nil {
 				return err

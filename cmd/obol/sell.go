@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1255,7 +1256,7 @@ func autoRegisterServiceOffer(ctx context.Context, cfg *config.Config, u *ui.UI,
 	}
 	defer pf.Stop()
 
-	signer := erc8004.NewRemoteSigner(fmt.Sprintf("http://localhost:%d", pf.localPort))
+	signer := erc8004.NewRemoteSignerWithToken(fmt.Sprintf("http://localhost:%d", pf.localPort), pf.authToken)
 	addr, err := signer.GetAddress(ctx)
 	if err != nil {
 		return err
@@ -3454,7 +3455,7 @@ func registerDirectViaSigner(ctx context.Context, cfg *config.Config, u *ui.UI, 
 	}
 	defer pf.Stop()
 
-	signer := erc8004.NewRemoteSigner(fmt.Sprintf("http://localhost:%d", pf.localPort))
+	signer := erc8004.NewRemoteSignerWithToken(fmt.Sprintf("http://localhost:%d", pf.localPort), pf.authToken)
 	addr, err := signer.GetAddress(ctx)
 	if err != nil {
 		return true, err
@@ -3782,7 +3783,13 @@ func startSignerPortForward(cfg *config.Config, namespace string) (*signerPortFo
 
 	select {
 	case p := <-parsedPort:
-		return &signerPortForwarder{cmd: cmd, localPort: p, done: done, cancel: cancel}, nil
+		return &signerPortForwarder{
+			cmd:       cmd,
+			localPort: p,
+			authToken: readRemoteSignerAuthToken(kubectlBinary, kubeconfigPath, namespace),
+			done:      done,
+			cancel:    cancel,
+		}, nil
 	case err := <-parseErr:
 		cancel()
 		return nil, err
@@ -3802,8 +3809,36 @@ func startSignerPortForward(cfg *config.Config, namespace string) (*signerPortFo
 type signerPortForwarder struct {
 	cmd       *exec.Cmd
 	localPort int
+	authToken string
 	done      chan error
 	cancel    context.CancelFunc
+}
+
+// readRemoteSignerAuthToken best-effort reads the bearer token protecting the
+// namespace's remote-signer (remote-signer-auth for Hermes, remote-signer-keystore
+// for CRD sub-agents). Empty when the signer runs without auth.
+func readRemoteSignerAuthToken(kubectlBinary, kubeconfigPath, namespace string) string {
+	for _, secretName := range []string{"remote-signer-auth", "remote-signer-keystore"} {
+		out, err := kubectl.Output(kubectlBinary, kubeconfigPath,
+			"get", "secret", secretName, "-n", namespace, "-o", "json")
+		if err != nil {
+			continue
+		}
+		var sec struct {
+			Data map[string]string `json:"data"`
+		}
+		if json.Unmarshal([]byte(out), &sec) != nil {
+			continue
+		}
+		if raw := strings.TrimSpace(sec.Data["authToken"]); raw != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil {
+				if tok := strings.TrimSpace(string(decoded)); tok != "" {
+					return tok
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Stop terminates the port-forward process.

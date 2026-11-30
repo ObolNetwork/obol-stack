@@ -21,6 +21,7 @@ import (
 	"github.com/ObolNetwork/obol-stack/internal/dns"
 	"github.com/ObolNetwork/obol-stack/internal/fsutil"
 	"github.com/ObolNetwork/obol-stack/internal/helmcmd"
+	"github.com/ObolNetwork/obol-stack/internal/kubectl"
 	"github.com/ObolNetwork/obol-stack/internal/model"
 	"github.com/ObolNetwork/obol-stack/internal/tunnel"
 	"github.com/ObolNetwork/obol-stack/internal/ui"
@@ -33,6 +34,8 @@ const (
 	valuesFileName       = "values-hermes.yaml"
 	helmfileFileName     = "helmfile.yaml"
 	gatewayTokenFileName = ".gateway-token"
+	signerTokenFileName  = ".signer-token"
+	signerAuthSecretName = "remote-signer-auth"
 	obolSkillsDirName    = "obol-skills"
 
 	// renovate: datasource=helm depName=raw registryUrl=https://bedag.github.io/helm-charts/
@@ -335,8 +338,15 @@ func syncDeployment(cfg *config.Config, id string, u *ui.UI) error {
 		return fmt.Errorf("helmfile sync failed: %w", err)
 	}
 
-	// Publish wallet-metadata ConfigMap for the frontend (namespace now exists).
+	// Publish wallet-metadata ConfigMap for the frontend (namespace now exists)
+	// and wire SIGNER__AUTH__TOKEN onto the remote-signer Deployment via SSA.
 	applyWalletMetadataConfigMap(cfg, id, deploymentDir)
+	if err := applyRemoteSignerAuthEnv(cfg, id); err != nil {
+		// Hermes already sends the bearer token; without this patch the
+		// signer just doesn't check it. Say so instead of failing the sync.
+		u.Warnf("remote-signer auth not enabled (the signer accepts unauthenticated requests from its namespace): %v", err)
+		u.Dim("  Retry with: obol agent sync")
+	}
 
 	return nil
 }
@@ -719,6 +729,10 @@ func writeDeploymentFiles(cfg *config.Config, id, deploymentDir, agentBaseURL st
 	if err != nil {
 		return err
 	}
+	signerToken, err := ensureSignerToken(deploymentDir)
+	if err != nil {
+		return err
+	}
 
 	namespace := agentruntime.Namespace(agentruntime.Hermes, id)
 	hostname := agentruntime.Hostname(agentruntime.Hermes, id)
@@ -732,7 +746,7 @@ func writeDeploymentFiles(cfg *config.Config, id, deploymentDir, agentBaseURL st
 		return err
 	}
 
-	if err := fsutil.WriteSecret(filepath.Join(deploymentDir, valuesFileName), []byte(generateValues(namespace, hostname, dashboardHost, agentBaseURL, token, primary, configData))); err != nil {
+	if err := fsutil.WriteSecret(filepath.Join(deploymentDir, valuesFileName), []byte(generateValuesWithSignerAuth(namespace, hostname, dashboardHost, agentBaseURL, token, signerToken, primary, configData))); err != nil {
 		return fmt.Errorf("failed to write %s: %w", valuesFileName, err)
 	}
 	if err := os.WriteFile(filepath.Join(deploymentDir, helmfileFileName), []byte(generateHelmfile(namespace)), 0o600); err != nil {
@@ -815,6 +829,10 @@ func printDashboardAccessGuidance(u *ui.UI, id string) {
 }
 
 func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token, primary string, configData []byte) string {
+	return generateValuesWithSignerAuth(namespace, hostname, dashboardHostname, agentBaseURL, token, "", primary, configData)
+}
+
+func generateValuesWithSignerAuth(namespace, hostname, dashboardHostname, agentBaseURL, token, signerToken, primary string, configData []byte) string {
 	desc := agentruntime.Describe(agentruntime.Hermes)
 	configChecksum := sha256.Sum256(configData)
 
@@ -841,7 +859,25 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
     type: Opaque
     stringData:
       API_SERVER_KEY: %s
+`, desc.ServiceName, namespace, desc.ServiceName, namespace, desc.ServiceName, quoteYAML(token))
 
+	if signerToken != "" {
+		fmt.Fprintf(&b, `
+  - apiVersion: v1
+    kind: Secret
+    metadata:
+      name: %s
+      namespace: %s
+      labels:
+        app.kubernetes.io/name: remote-signer
+        app.kubernetes.io/managed-by: obol
+    type: Opaque
+    stringData:
+      authToken: %s
+`, signerAuthSecretName, namespace, quoteYAML(signerToken))
+	}
+
+	fmt.Fprintf(&b, `
   - apiVersion: v1
     kind: ConfigMap
     metadata:
@@ -852,7 +888,7 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
         app.kubernetes.io/managed-by: obol
     data:
       config.yaml: |
-`, desc.ServiceName, namespace, desc.ServiceName, namespace, desc.ServiceName, quoteYAML(token), desc.ConfigMapName, namespace, desc.ServiceName)
+`, desc.ConfigMapName, namespace, desc.ServiceName)
 	b.WriteString(indentBlock(string(configData), "        "))
 	fmt.Fprintf(&b, `
   - apiVersion: v1
@@ -914,10 +950,17 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
             runAsGroup: %d
             fsGroup: %d
             fsGroupChangePolicy: Always
+            seccompProfile:
+              type: RuntimeDefault
           initContainers:
             - name: init-hermes-data
               image: %s
               imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
               resources:
                 requests:
                   memory: 32Mi
@@ -960,6 +1003,11 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
             - name: %s
               image: %s
               imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
               # Same as the controller's sub-agents (serviceoffercontroller/resources.go).
               resources:
                 requests:
@@ -1006,7 +1054,13 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
                   value: %s
                 - name: OBOL_SKILLS_DIR
                   value: /data/.hermes/%s
-	`, desc.DataPVCName, namespace, desc.ServiceName, desc.ServiceName, namespace, desc.ServiceName, desc.ServiceName, desc.ServiceName, configChecksum, desc.ServiceName, containerUID, containerGID, containerGID, quoteYAML(image()), desc.ServiceName, quoteYAML(image()), quoteYAML(hermesBinary), desc.DefaultPort, desc.DefaultPort, quoteYAML(primary), quoteYAML(namespace), obolSkillsDirName)
+                - name: REMOTE_SIGNER_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: %s
+                      key: authToken
+                      optional: true
+	`, desc.DataPVCName, namespace, desc.ServiceName, desc.ServiceName, namespace, desc.ServiceName, desc.ServiceName, desc.ServiceName, configChecksum, desc.ServiceName, containerUID, containerGID, containerGID, quoteYAML(image()), desc.ServiceName, quoteYAML(image()), quoteYAML(hermesBinary), desc.DefaultPort, desc.DefaultPort, quoteYAML(primary), quoteYAML(namespace), obolSkillsDirName, signerAuthSecretName)
 
 	if agentBaseURL != "" {
 		fmt.Fprintf(&b, "                - name: AGENT_BASE_URL\n                  value: %s\n", quoteYAML(agentBaseURL))
@@ -1036,6 +1090,11 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
             - name: hermes-dashboard
               image: %s
               imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
               resources:
                 requests:
                   memory: 64Mi
@@ -1178,6 +1237,60 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
         - backendRefs:
             - name: %s
               port: %d
+
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: remote-signer-isolation
+      namespace: %s
+      labels:
+        app.kubernetes.io/name: remote-signer
+        app.kubernetes.io/managed-by: obol
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: remote-signer
+      policyTypes:
+        - Ingress
+      ingress:
+        - from:
+            - podSelector: {}
+          ports:
+            - port: 9000
+              protocol: TCP
+
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: hermes-ingress
+      namespace: %s
+      labels:
+        app.kubernetes.io/name: %s
+        app.kubernetes.io/managed-by: obol
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: %s
+      policyTypes:
+        - Ingress
+      ingress:
+        - from:
+            - podSelector: {}
+        - from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: traefik
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: obol-frontend
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: monitoring
+          ports:
+            - port: %d
+              protocol: TCP
+            - port: %d
+              protocol: TCP
 `, desc.DefaultPort, desc.DefaultPort, desc.DefaultPort,
 		quoteYAML(image()), quoteYAML(hermesBinary), dashboardPort, dashboardPort, desc.DefaultPort,
 		quoteYAML(DashboardBasicAuthUsername),
@@ -1186,7 +1299,8 @@ func generateValues(namespace, hostname, dashboardHostname, agentBaseURL, token,
 		desc.ServiceName, namespace, desc.ServiceName, desc.ServiceName, desc.DefaultPort, dashboardPort,
 		desc.ServiceName, namespace, quoteYAML(hostname), desc.ServiceName, desc.DefaultPort,
 		desc.ServiceName, namespace, quoteYAML(dashboardHostname),
-		DashboardPasswordLoginPath, desc.ServiceName, dashboardPort)
+		DashboardPasswordLoginPath, desc.ServiceName, dashboardPort,
+		namespace, namespace, desc.ServiceName, desc.ServiceName, desc.DefaultPort, dashboardPort)
 
 	return strings.ReplaceAll(b.String(), "\t", "")
 }
@@ -1459,6 +1573,54 @@ func persistGatewayToken(deploymentDir, token string) error {
 		return errors.New("gateway token is empty")
 	}
 	return fsutil.WriteSecret(gatewayTokenPath(deploymentDir), []byte(token+"\n"))
+}
+
+func signerTokenPath(deploymentDir string) string {
+	return filepath.Join(deploymentDir, signerTokenFileName)
+}
+
+func ensureSignerToken(deploymentDir string) (string, error) {
+	if data, err := os.ReadFile(signerTokenPath(deploymentDir)); err == nil {
+		if token := strings.TrimSpace(string(data)); token != "" {
+			return token, nil
+		}
+	}
+	token, err := generateGatewayToken()
+	if err != nil {
+		return "", err
+	}
+	if err := fsutil.WriteSecret(signerTokenPath(deploymentDir), []byte(token+"\n")); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// applyRemoteSignerAuthEnv wires SIGNER__AUTH__TOKEN from Secret/remote-signer-auth
+// onto the Helm-managed Deployment/remote-signer via server-side apply under a
+// dedicated field manager so subsequent helmfile syncs preserve it.
+func applyRemoteSignerAuthEnv(cfg *config.Config, id string) error {
+	namespace := agentruntime.Namespace(agentruntime.Hermes, id)
+	kubeconfigPath := filepath.Join(cfg.ConfigDir, "kubeconfig.yaml")
+	kubectlBinary := cfg.ToolPath("kubectl")
+	manifest := fmt.Sprintf(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: remote-signer
+  namespace: %s
+spec:
+  template:
+    spec:
+      containers:
+        - name: remote-signer
+          env:
+            - name: SIGNER__AUTH__TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: %s
+                  key: authToken
+                  optional: true
+`, namespace, signerAuthSecretName)
+	return kubectl.ApplyServerSideForceConflicts(kubectlBinary, kubeconfigPath, []byte(manifest), "obol-signer-auth")
 }
 
 func generateGatewayToken() (string, error) {

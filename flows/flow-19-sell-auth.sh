@@ -155,6 +155,10 @@ fi
 # in internal/serviceoffercontroller/agent_wallet.go). Best-effort fetch.
 REMOTE_SIGNER_TOKEN=$("$OBOL" kubectl get secret remote-signer-keystore -n "$NS" \
     -o jsonpath='{.data.authToken}' 2>/dev/null | base64 -d 2>/dev/null || true)
+if [ -z "$REMOTE_SIGNER_TOKEN" ]; then
+    REMOTE_SIGNER_TOKEN=$("$OBOL" kubectl get secret remote-signer-auth -n "$NS" \
+        -o jsonpath='{.data.authToken}' 2>/dev/null | base64 -d 2>/dev/null || true)
+fi
 export REMOTE_SIGNER_TOKEN
 export REMOTE_SIGNER_URL="http://localhost:${PF_PORT}"
 

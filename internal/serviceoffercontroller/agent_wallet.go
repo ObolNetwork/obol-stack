@@ -226,10 +226,13 @@ func remoteSignerManifests(agent *monetizeapi.Agent) []*unstructured.Unstructure
 				"spec": map[string]any{
 					automountSATokenKey: false,
 					securityContextKey: map[string]any{
-						// Remote-signer image runs as non-root; fsGroup makes
-						// the mounted Secret readable by the pod without an
-						// init container chowning files.
+						// Remote-signer image runs as UID 1000; pin it so
+						// runAsNonRoot is verifiable, and fsGroup makes the
+						// mounted Secret readable without a chowning init
+						// container.
 						runAsNonRootKey: true,
+						runAsUserKey:    int64(1000),
+						runAsGroupKey:   int64(1000),
 						fsGroupKey:      int64(1000),
 						seccompProfileKey: map[string]any{
 							"type": seccompRuntimeDefault,

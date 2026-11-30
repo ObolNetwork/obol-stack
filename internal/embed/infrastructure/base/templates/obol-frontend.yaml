@@ -143,3 +143,28 @@ subjects:
   - kind: ServiceAccount
     name: obol-frontend
     namespace: obol-frontend
+
+---
+# Ingress isolation for obol-frontend: only Traefik (for Host: obol.stack) and
+# monitoring may connect to the operator dashboard pod directly over the pod
+# network.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: obol-frontend-ingress
+  namespace: obol-frontend
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 3000
+          protocol: TCP

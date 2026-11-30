@@ -21,15 +21,29 @@ import (
 // RemoteSigner wraps the remote-signer REST API for signing operations.
 // It communicates with the signer over HTTP (typically via a port-forward).
 type RemoteSigner struct {
-	baseURL string
-	client  *http.Client
+	baseURL   string
+	authToken string
+	client    *http.Client
 }
 
 // NewRemoteSigner creates a client for the remote-signer API at the given base URL.
 func NewRemoteSigner(baseURL string) *RemoteSigner {
+	return NewRemoteSignerWithToken(baseURL, "")
+}
+
+// NewRemoteSignerWithToken creates a client for the remote-signer API that
+// sends Authorization: Bearer <authToken> when authToken is non-empty.
+func NewRemoteSignerWithToken(baseURL, authToken string) *RemoteSigner {
 	return &RemoteSigner{
-		baseURL: baseURL,
-		client:  &http.Client{Timeout: 30 * time.Second},
+		baseURL:   baseURL,
+		authToken: authToken,
+		client:    &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (s *RemoteSigner) setAuth(req *http.Request) {
+	if s.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+s.authToken)
 	}
 }
 
@@ -45,6 +59,7 @@ func (s *RemoteSigner) GetAddress(ctx context.Context) (common.Address, error) {
 	if err != nil {
 		return common.Address{}, fmt.Errorf("remote-signer: build request: %w", err)
 	}
+	s.setAuth(req)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -104,6 +119,7 @@ func (s *RemoteSigner) SignTransaction(ctx context.Context, addr common.Address,
 		return "", fmt.Errorf("remote-signer: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	s.setAuth(req)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -144,6 +160,7 @@ func (s *RemoteSigner) SignMessage(ctx context.Context, addr common.Address, mes
 		return "", fmt.Errorf("remote-signer: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	s.setAuth(req)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -196,6 +213,7 @@ func (s *RemoteSigner) SignTypedData(ctx context.Context, addr common.Address, d
 		return "", fmt.Errorf("remote-signer: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	s.setAuth(req)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
