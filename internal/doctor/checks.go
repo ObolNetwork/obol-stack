@@ -36,6 +36,7 @@ func Checks(r Repairs) []Check {
 		{ID: "disk", Group: GroupHost, Title: "Disk space", Run: checkDisk},
 		{ID: "hosts", Group: GroupHost, Title: "obol.stack name", Run: checkHostsEntry},
 		{ID: "ports", Group: GroupHost, Title: "Ingress ports", Run: checkPorts},
+		{ID: "bind-exposure", Group: GroupHost, Title: "Port exposure", Run: checkBindExposure},
 		{ID: "obol", Group: GroupTools, Title: "obol version", Online: true, Run: checkObolVersion},
 		{ID: "tools", Group: GroupTools, Title: "Pinned tools", Run: checkTools, Repair: r.InstallTools},
 		{ID: ClusterCheckID, Group: GroupStack, Title: "Cluster", Run: checkCluster, Repair: r.RefreshKubeconfig},
@@ -207,6 +208,35 @@ func checkPorts(ctx context.Context, e *Env) Result {
 	}
 
 	return ok(strings.Join(ports, ", ") + " free")
+}
+
+func checkBindExposure(ctx context.Context, e *Env) Result {
+	if e.Cfg == nil || defaults.DetectedBackendName(e.Cfg) != "k3d" {
+		return skip("applies to k3d clusters")
+	}
+	stackID := defaults.StackID(e.Cfg)
+	if stackID == "" {
+		return skip("stack not initialized")
+	}
+	out, err := e.Run(ctx, "docker", "ps",
+		"--filter", "label=k3d.cluster=obol-stack-"+stackID,
+		"--format", "{{.Names}}\t{{.Ports}}")
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		return skip("cluster containers not running")
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		if strings.Contains(line, "0.0.0.0:") || strings.Contains(line, ":::") || strings.Contains(line, "[::]:") {
+			// Info, not warn: every cluster created before v0.19 binds
+			// 0.0.0.0, and the only in-place fix is a firewall rule.
+			// Recreating the cluster is the user's call.
+			return Result{
+				Status:  StatusInfo,
+				Message: "cluster ports listen on all interfaces (0.0.0.0); ufw does not filter Docker's published ports",
+				Hint:    "on a LAN or public host, drop them in the DOCKER-USER chain; or rebind (v0.19+ default: 127.0.0.1, plus docker0 on Linux) by recreating the cluster: obol stack export --file <f>, obol stack init --force, obol stack down, obol stack up, obol stack import <f> --cluster-only",
+			}
+		}
+	}
+	return ok("cluster ports bound to local addresses only")
 }
 
 // --- Tools --------------------------------------------------------------

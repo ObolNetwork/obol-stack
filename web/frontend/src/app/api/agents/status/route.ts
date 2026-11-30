@@ -2,8 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { AgentClient } from '@/lib/services/agents';
 import type { AgentInstanceHealth, AgentRuntime } from '@/types/agent';
 import { logSafe } from '@/lib/utils/log-safe';
+import { rejectUntrustedRead } from '@/lib/middleware/origin-check';
 
 export async function GET(request: NextRequest) {
+  const guard = rejectUntrustedRead(request);
+  if (guard) return guard;
   const id = request.nextUrl.searchParams.get('id');
   const namespace = request.nextUrl.searchParams.get('namespace');
   const runtime = request.nextUrl.searchParams.get(

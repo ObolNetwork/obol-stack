@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { AgentClient } from '@/lib/services/agents';
+import { rejectUntrustedRead } from '@/lib/middleware/origin-check';
 import { SellClient } from '@/lib/services/sell';
 import { fetchRawCatalog } from '@/lib/marketplace';
 import { attachAgentListings } from '@/lib/services/agent-listing';
@@ -8,7 +9,9 @@ import { offerKey } from '@/lib/services/sell-catalog';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const guard = rejectUntrustedRead(request);
+  if (guard) return guard;
   try {
     const client = new AgentClient();
     const sell = new SellClient();

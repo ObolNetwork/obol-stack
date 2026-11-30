@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { PrometheusClient } from '@/lib/services/prometheus';
+import { rejectUntrustedRead } from '@/lib/middleware/origin-check';
 import { KubernetesAPIClient } from '@/lib/services/kubernetes-api';
 import {
   AztecClientMetrics,
@@ -29,7 +30,9 @@ import {
 } from '@/lib/models/application-instances';
 import { resolveMetricsFetchUrl } from '@/lib/utils/cluster-url';
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const guard = rejectUntrustedRead(request);
+  if (guard) return guard;
   try {
     const prometheus = new PrometheusClient(config.prometheusUrl);
     const k8s = new KubernetesAPIClient();

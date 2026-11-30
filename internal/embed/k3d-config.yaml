@@ -9,17 +9,19 @@ volumes:
   - volume: {{DATA_DIR}}:/data
     nodeFilters:
       - all
+kubeAPI:
+  hostIP: "{{BIND_HOST_IP}}"
 ports:
-  - port: 80:80
+  - port: {{BIND_PORT_PREFIX}}80:80
     nodeFilters:
       - loadbalancer
-  - port: 8080:80
+  - port: {{BIND_PORT_PREFIX}}8080:80
     nodeFilters:
       - loadbalancer
-  - port: 443:443
+  - port: {{BIND_PORT_PREFIX}}443:443
     nodeFilters:
       - loadbalancer
-  - port: 8443:443
+  - port: {{BIND_PORT_PREFIX}}8443:443
     nodeFilters:
       - loadbalancer
 options:

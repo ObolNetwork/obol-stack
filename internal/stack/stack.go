@@ -44,10 +44,26 @@ const (
 	stackIDFile    = ".stack-id"
 )
 
+// InitOptions are the obol stack init settings.
+type InitOptions struct {
+	// Force overwrites an existing stack configuration (--force).
+	Force bool
+	// Backend is k3d (default) or k3s.
+	Backend string
+	// SkipConfirm answers yes to the backend-switch prompt (--yes).
+	SkipConfirm bool
+	// NodeMemory is the k3d --node-memory setting ("" = OBOL_NODE_MEMORY, then auto).
+	NodeMemory string
+	// BindAddress is the k3d --bind-address setting ("" = OBOL_BIND_ADDRESS, then the default).
+	BindAddress string
+}
+
 // Init initializes the stack configuration. When --force switches backends
 // the old cluster is destroyed, which always needs confirmation: a default-No
-// prompt on a TTY, or skipConfirm (--yes) in non-interactive shells.
-func Init(cfg *config.Config, u *ui.UI, force bool, backendName string, skipConfirm bool, nodeMemory string) error {
+// prompt on a TTY, or SkipConfirm (--yes) in non-interactive shells.
+func Init(cfg *config.Config, u *ui.UI, opts InitOptions) error {
+	force, backendName, skipConfirm := opts.Force, opts.Backend, opts.SkipConfirm
+	nodeMemory, bindAddr := opts.NodeMemory, opts.BindAddress
 	// Check if any stack config already exists (legacy k3d.yaml included).
 	stackIDPath := filepath.Join(cfg.ConfigDir, stackIDFile)
 	hasExistingConfig := false
@@ -68,8 +84,10 @@ func Init(cfg *config.Config, u *ui.UI, force bool, backendName string, skipConf
 
 	// Check if stack ID already exists (preserve on --force)
 	var stackID string
+	preservedID := false
 	if existingID, err := os.ReadFile(stackIDPath); err == nil {
 		stackID = strings.TrimSpace(string(existingID))
+		preservedID = stackID != ""
 		u.Warnf("Preserving existing stack ID: %s (use purge to reset)", stackID)
 	} else {
 		stackID = petname.Generate(2, "-")
@@ -92,10 +110,17 @@ func Init(cfg *config.Config, u *ui.UI, force bool, backendName string, skipConf
 		return err
 	}
 
-	if kb, ok := backend.(*K3dBackend); ok {
+	switch kb := backend.(type) {
+	case *K3dBackend:
 		kb.NodeMemory = nodeMemory
-	} else if nodeMemory != "" {
-		u.Warnf("--node-memory applies to the k3d backend only; the %s backend runs on the host directly", backend.Name())
+		kb.BindAddress = bindAddr
+	default:
+		if nodeMemory != "" {
+			u.Warnf("--node-memory applies to the k3d backend only; the %s backend runs on the host directly", backend.Name())
+		}
+		if bindAddr != "" {
+			u.Warnf("--bind-address applies to the k3d backend only; restrict the %s backend's ports with a host firewall", backend.Name())
+		}
 	}
 
 	u.Info("Initializing cluster configuration")
@@ -136,7 +161,17 @@ func Init(cfg *config.Config, u *ui.UI, force bool, backendName string, skipConf
 		return err
 	}
 
-	if _, err := stackdefaults.EnsureLiteLLMMasterKey(cfg); err != nil {
+	// A same-backend --force leaves a running cluster in place, and its
+	// litellm-secrets and agent configs still carry the pre-v0.19 key: adopt
+	// it rather than mint a new one under it. Anything else (fresh stack,
+	// backend switch, cluster already down) gets a random key; an archive
+	// restored later brings its own key along (stackbackup).
+	keepLegacyKey := false
+	if preservedID && stackdefaults.DetectedBackendName(cfg) == backendName {
+		running, err := backend.IsRunning(cfg, stackID)
+		keepLegacyKey = err == nil && running
+	}
+	if _, err := stackdefaults.EnsureLiteLLMMasterKeyFor(cfg, stackID, keepLegacyKey); err != nil {
 		return err
 	}
 
@@ -667,6 +702,7 @@ func syncDefaults(cfg *config.Config, u *ui.UI, kubeconfigPath string, dataDir s
 	// AFTER autoConfigureLLM (recorded intent wins) and BEFORE the default
 	// Hermes setup below (the agent's default model is the model_list head).
 	// No-op when `obol model ...` was never used.
+	model.MigratePlaintextAPIKeys(cfg, u)
 	model.ReconcileRecorded(cfg, u)
 
 	// Deploy default Hermes instance (non-fatal on failure).
