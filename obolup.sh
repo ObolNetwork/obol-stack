@@ -1223,6 +1223,15 @@ EOF
 	if [[ -n "$bind" ]]; then
 		echo "Environment=\"OLLAMA_HOST=$bind:11434\""
 	fi
+	# Smaller KV cache: Hermes asks for >=64K context, and an 8-bit cache
+	# (which needs flash attention) takes about half the memory of the f16
+	# default, in RAM or VRAM. Parallel slots, loaded-model count and keep-alive
+	# stay at Ollama's defaults: capping them would queue paid buyers behind
+	# the operator. Override with 'sudo systemctl edit ollama'.
+	cat <<'EOF'
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+EOF
 	if [[ -n "$prestart" ]]; then
 		# NoNewPrivileges stops the setuid nvidia-modprobe that the NVIDIA
 		# libraries run to create /dev/nvidia-uvm after a cold boot, so do
