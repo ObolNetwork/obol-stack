@@ -327,7 +327,7 @@ func TestApplyBindAddresses_ExtraAddressGetsIngressAndAPI(t *testing.T) {
 		"- port: 172.17.0.1:8080:80",
 		"- port: 172.17.0.1:443:443",
 		"- port: 172.17.0.1:8443:443",
-		"- port: 172.17.0.1:40123:6443",
+		"- port: 172.17.0.1:40123:6443\n    nodeFilters:\n      - server:0:direct",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("k3d config missing %q:\n%s", want, out)
@@ -360,7 +360,12 @@ func TestRewriteConflictingPorts_FallbackOnEveryBindAddress(t *testing.T) {
 		func(p int) bool { return !busy[p] },
 		func() (int, error) { return 40999, nil },
 		map[int]bool{})
-	for _, want := range []string{"- port: 127.0.0.1:40999:80", "- port: 172.17.0.1:40999:80", "- port: 172.17.0.1:443:443"} {
+	for _, want := range []string{
+		"- port: 127.0.0.1:40999:80",
+		"- port: 172.17.0.1:40999:80",
+		"- port: 172.17.0.1:443:443",
+		"- port: 172.17.0.1:40123:6443\n    nodeFilters:\n      - server:0:direct",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q after fallback:\n%s", want, out)
 		}

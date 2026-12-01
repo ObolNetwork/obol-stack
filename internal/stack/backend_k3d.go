@@ -117,9 +117,9 @@ func bindPrefix(addr netip.Addr) string {
 }
 
 // applyBindAddresses templates the k3d config for addrs: the first address
-// takes the kubeAPI hostIP and the template's ingress mappings; every further
-// address gets its own copy of the ingress mappings plus a serverlb mapping
-// to 6443 on the same, fixed API host port.
+// takes the kubeAPI hostIP and the template's ingress mappings. Each
+// additional address shares the same host API port and gets its own ingress
+// mappings.
 func applyBindAddresses(k3dConfig string, addrs []netip.Addr, pickPort func() (int, error)) (string, error) {
 	k3dConfig = strings.ReplaceAll(k3dConfig, "{{BIND_HOST_IP}}", addrs[0].String())
 	k3dConfig = strings.ReplaceAll(k3dConfig, "{{BIND_PORT_PREFIX}}", bindPrefix(addrs[0]))
@@ -138,9 +138,16 @@ func applyBindAddresses(k3dConfig string, addrs []netip.Addr, pickPort func() (i
 	k3dConfig = strings.Replace(k3dConfig, apiLine, apiLine+fmt.Sprintf("  hostPort: \"%d\"\n", apiPort), 1)
 
 	for _, addr := range addrs[1:] {
-		for _, hp := range [][2]int{{80, 80}, {8080, 80}, {443, 443}, {8443, 443}, {apiPort, 6443}} {
-			k3dConfig = insertK3dPortMapping(k3dConfig, portBlockWithPrefix(bindPrefix(addr), hp[0], hp[1]))
+		prefix := bindPrefix(addr)
+		for _, hp := range [][2]int{{80, 80}, {8080, 80}, {443, 443}, {8443, 443}} {
+			k3dConfig = insertK3dPortMapping(k3dConfig, portBlockWithPrefix(prefix, hp[0], hp[1]))
 		}
+		// k3d's kubeAPI binding and an explicit port mapping to the same
+		// serverlb port can overwrite each other in Docker. Publish secondary
+		// API addresses directly on the k3s server to keep the primary binding
+		// advertised in the kubeconfig reachable.
+		apiMapping := fmt.Sprintf("  - port: %s%d:6443\n    nodeFilters:\n      - server:0:direct\n", prefix, apiPort)
+		k3dConfig = insertK3dPortMapping(k3dConfig, apiMapping)
 	}
 	return k3dConfig, nil
 }
