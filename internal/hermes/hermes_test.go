@@ -860,3 +860,42 @@ func TestGenerateValues_MemoryLimits(t *testing.T) {
 		t.Errorf("checked %d containers, want init + hermes + dashboard", checked)
 	}
 }
+
+func TestGenerateValuesWithSignerAuth_RendersSignerIsolationAndAuthSecret(t *testing.T) {
+	values := generateValuesWithSignerAuth(
+		"hermes-obol-agent", "h.obol.stack", "d.obol.stack", "", "gw-tok", "sig-tok", "m",
+		[]byte("model:\n  default: m\n"),
+	)
+
+	var doc struct {
+		Resources []map[string]any `yaml:"resources"`
+	}
+	if err := yaml.Unmarshal([]byte(values), &doc); err != nil {
+		t.Fatalf("invalid YAML: %v\n%s", err, values)
+	}
+
+	var sawSecret, sawSignerNetPol, sawHermesNetPol bool
+	for _, r := range doc.Resources {
+		meta, _ := r["metadata"].(map[string]any)
+		name, _ := meta["name"].(string)
+		switch r["kind"] {
+		case "Secret":
+			if name == signerAuthSecretName {
+				sawSecret = true
+			}
+		case "NetworkPolicy":
+			if name == "remote-signer-isolation" {
+				sawSignerNetPol = true
+			}
+			if name == "hermes-ingress" {
+				sawHermesNetPol = true
+			}
+		}
+	}
+	if !sawSecret || !sawSignerNetPol || !sawHermesNetPol {
+		t.Fatalf("missing expected security resources: secret=%v signerNetPol=%v hermesNetPol=%v", sawSecret, sawSignerNetPol, sawHermesNetPol)
+	}
+	if !strings.Contains(values, "name: REMOTE_SIGNER_TOKEN") {
+		t.Fatal("hermes container missing REMOTE_SIGNER_TOKEN env")
+	}
+}

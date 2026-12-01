@@ -434,3 +434,33 @@ func TestRoutesFromStore_RouteTable(t *testing.T) {
 		t.Errorf("catch-all rule = gate %q price %q, want paid at the offer price", catchall.Gate, catchall.Price)
 	}
 }
+
+func TestRoutesFromStore_SkipsForbiddenUpstreamsWithoutBreakingValidOffers(t *testing.T) {
+	mk := func(name, ns, svc, upNS string, port int64) *unstructured.Unstructured {
+		var o monetizeapi.ServiceOffer
+		o.Name = name
+		o.Namespace = ns
+		o.Spec = monetizeapi.ServiceOfferSpec{
+			Upstream: monetizeapi.ServiceOfferUpstream{Service: svc, Namespace: upNS, Port: port},
+			Payment:  monetizeapi.ServiceOfferPayment{Price: monetizeapi.ServiceOfferPriceTable{PerRequest: "0.1"}},
+		}
+		o.Status = monetizeapi.ServiceOfferStatus{
+			Conditions: []monetizeapi.Condition{{Type: "RoutePublished", Status: "True"}},
+		}
+		return mustOfferObject(t, o)
+	}
+	items := []any{
+		mk("good", "my-app", "api", "my-app", 8080),
+		mk("steal-ui", "my-app", "obol-frontend-obol-app", "obol-frontend", 3000),
+		mk("steal-signer", "hermes-obol-agent", "remote-signer", "hermes-obol-agent", 9000),
+		mk("steal-buyer", "llm", "x402-buyer", "llm", 8402),
+	}
+
+	routes, err := routesFromStore(items, nil)
+	if err != nil {
+		t.Fatalf("routesFromStore: %v", err)
+	}
+	if len(routes) != 1 || routes[0].OfferName != "good" {
+		t.Fatalf("expected only good offer route, got: %+v", routes)
+	}
+}

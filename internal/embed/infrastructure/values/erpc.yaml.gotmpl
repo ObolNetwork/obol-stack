@@ -155,7 +155,10 @@ config: |-
               maxCount: 1
       cors:
         allowedOrigins:
-          - "*"
+          - "http://{{ $publicDomain }}"
+          - "http://{{ $publicDomain }}:8080"
+          - "https://{{ $publicDomain }}"
+          - "https://{{ $publicDomain }}:8443"
         allowedMethods:
           - "GET"
           - "POST"
@@ -163,10 +166,13 @@ config: |-
           - "DELETE"
           - "OPTIONS"
         allowedHeaders:
-          - "*"
+          - "Content-Type"
+          - "Authorization"
+          - "X-Payment"
+          - "Payment-Signature"
         exposedHeaders:
           - "X-Request-ID"
-        allowCredentials: true
+        allowCredentials: false
         maxAge: 3600
 
 # Secret env variables (chart-managed secret for inline values)

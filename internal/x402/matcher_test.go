@@ -227,3 +227,46 @@ func patterns(routes []RouteRule) []string {
 	}
 	return out
 }
+
+func TestMatchRouteMethod_EnforcesPerMethodGate(t *testing.T) {
+	routes := []RouteRule{
+		{Pattern: "/services/app/items", Methods: []string{"GET"}, Gate: "free", Price: "0"},
+		{Pattern: "/services/app/items", Methods: []string{"POST"}, Gate: "paid", Price: "0.5"},
+	}
+	sortRoutesBySpecificity(routes)
+
+	if r := matchRouteMethod(routes, "GET", "/services/app/items"); r == nil || !r.IsFree() {
+		t.Fatalf("GET /services/app/items = %+v, want free rule", r)
+	}
+	if r := matchRouteMethod(routes, "HEAD", "/services/app/items"); r == nil || !r.IsFree() {
+		t.Fatalf("HEAD /services/app/items = %+v, want GET/free rule", r)
+	}
+	if r := matchRouteMethod(routes, "POST", "/services/app/items"); r == nil || r.IsFree() || r.Price != "0.5" {
+		t.Fatalf("POST /services/app/items = %+v, want paid 0.5 rule (must NOT match GET free rule)", r)
+	}
+	if r := matchRouteMethod(routes, "DELETE", "/services/app/items"); r != nil {
+		t.Fatalf("DELETE /services/app/items = %+v, want nil (unconfigured method)", r)
+	}
+}
+
+func TestIsCleanRequestPath(t *testing.T) {
+	for _, good := range []string{"/", "/services/foo/v1/chat/completions", "/rpc/mainnet"} {
+		if !isCleanRequestPath(good) {
+			t.Errorf("expected %q to be accepted", good)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"//evil",
+		"/services/app/free/../paid/secret",
+		"/services/app/free/..;/paid/secret",
+		"/services/app/%2e%2e/paid",
+		"/services/app/%2fpaid",
+		"/services/app/a//b",
+		`/services/app\paid`,
+	} {
+		if isCleanRequestPath(bad) {
+			t.Errorf("expected %q to be rejected", bad)
+		}
+	}
+}

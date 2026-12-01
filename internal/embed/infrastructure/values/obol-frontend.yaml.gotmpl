@@ -93,7 +93,20 @@ resources:
     memory: 512Mi
 
 podSecurityContext:
+  # The image's USER is the name "nextjs"; kubelet can only verify
+  # runAsNonRoot against a numeric uid, so pin the Dockerfile's 1001:1001.
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
   fsGroup: 1001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
 
 volumes:
   - name: auth-db

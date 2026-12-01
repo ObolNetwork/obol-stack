@@ -352,9 +352,15 @@ bob_remote_signer_address() {
     bob kubectl exec -n "$BOB_AGENT_NS" "deploy/$BOB_AGENT_DEPLOY" -c "$BOB_AGENT_CONTAINER" -- \
         python3 -c "
 import json
+import os
 import urllib.request
 
-resp = urllib.request.urlopen('http://remote-signer:9000/api/v1/keys', timeout=10)
+headers = {}
+tok = os.environ.get('REMOTE_SIGNER_TOKEN', '').strip()
+if tok:
+    headers['Authorization'] = f'Bearer {tok}'
+req = urllib.request.Request('http://remote-signer:9000/api/v1/keys', headers=headers)
+resp = urllib.request.urlopen(req, timeout=10)
 keys = json.loads(resp.read()).get('keys', [])
 print(keys[0] if keys else '')
 " 2>/dev/null || true

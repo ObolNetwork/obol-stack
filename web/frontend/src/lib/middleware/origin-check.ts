@@ -23,7 +23,46 @@ import type { NextRequest, NextResponse } from 'next/server';
  * for operators that need to pin specific origins.
  */
 const ALLOWED_HOSTNAME = 'obol.stack';
+const DEV_ALLOWED_HOSTNAMES = new Set(['obol.stack', 'localhost', '127.0.0.1']);
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
+
+// Only the Host header is checked. request.url is not: in a standalone
+// production build Next can derive it from the server's bind address
+// (0.0.0.0:3000), not from what the browser asked for, so checking it would
+// reject every legitimate request.
+function isAllowedRequestTarget(request: NextRequest | Request): boolean {
+  return isAllowedHostHeader(request.headers.get('host'));
+}
+
+function isAllowedHostHeader(hostHeader: string | null): boolean {
+  if (!hostHeader) return true;
+  let hostname = hostHeader.trim().toLowerCase();
+  if (!hostname) return false;
+  if (hostname.startsWith('[')) {
+    const end = hostname.indexOf(']');
+    if (end < 0) return false;
+    hostname = hostname.slice(1, end);
+  } else {
+    const colon = hostname.indexOf(':');
+    if (colon >= 0) hostname = hostname.slice(0, colon);
+  }
+  if (hostname === ALLOWED_HOSTNAME) return true;
+  const override = overrideOrigins();
+  if (override) {
+    for (const candidate of override) {
+      try {
+        if (new URL(candidate).hostname.toLowerCase() === hostname) return true;
+      } catch {
+        // ignore malformed override entry
+      }
+    }
+    return false;
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    return DEV_ALLOWED_HOSTNAMES.has(hostname) || hostname === '::1';
+  }
+  return false;
+}
 
 function overrideOrigins(): Set<string> | null {
   const env = process.env.OBOL_FRONTEND_ALLOWED_ORIGINS;
@@ -96,10 +135,65 @@ export function rejectCrossOriginCredentialRead(
   return rejectCrossOriginWithMode(request, true);
 }
 
+/**
+ * Guards operational read (GET/HEAD) routes against browser DNS-rebinding
+ * attacks (e.g. rebind.evil.com -> 127.0.0.1:3000 in host dev mode) and
+ * cross-site browser fetches while permitting legitimate same-origin browser
+ * reads (which omit Origin on GET) and local CLI/probe requests on obol.stack.
+ */
+export function rejectUntrustedRead(
+  request: NextRequest | Request
+): NextResponse | null {
+  if (!isAllowedRequestTarget(request)) {
+    return jsonResponse(
+      { error: 'request rejected: untrusted Host header' },
+      403
+    );
+  }
+  const secFetchSite = request.headers.get('sec-fetch-site');
+  if (secFetchSite && secFetchSite.toLowerCase() === 'cross-site') {
+    return jsonResponse(
+      { error: 'cross-site read rejected' },
+      403
+    );
+  }
+  const origin = request.headers.get('origin');
+  if (origin && !isAllowedOrigin(origin)) {
+    return jsonResponse(
+      { error: `cross-origin request rejected: Origin ${origin} not allowed` },
+      403
+    );
+  }
+  const referer = request.headers.get('referer');
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (!isAllowedOrigin(`${refUrl.protocol}//${refUrl.host}`)) {
+        return jsonResponse(
+          { error: 'cross-origin request rejected: Referer not allowed' },
+          403
+        );
+      }
+    } catch {
+      return jsonResponse(
+        { error: 'cross-origin request rejected: malformed Referer' },
+        403
+      );
+    }
+  }
+  return null;
+}
+
 function rejectCrossOriginWithMode(
   request: NextRequest | Request,
   protectReadMethods: boolean
 ): NextResponse | null {
+  if (!isAllowedRequestTarget(request)) {
+    return jsonResponse(
+      { error: 'request rejected: untrusted Host header' },
+      403
+    );
+  }
   const method = request.method.toUpperCase();
   if (
     method === 'OPTIONS' ||

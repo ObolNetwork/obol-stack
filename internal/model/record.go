@@ -258,14 +258,8 @@ func applyRecordedSecrets(cfg *config.Config, secrets map[string]string) (bool, 
 	if len(stringData) == 0 {
 		return false, nil
 	}
-	patch, err := json.Marshal(map[string]any{"stringData": stringData})
-	if err != nil {
-		return false, err
-	}
 	kubectlBinary, kubeconfigPath := kubectl.Paths(cfg)
-	if err := kubectl.RunSilent(kubectlBinary, kubeconfigPath,
-		"patch", "secret", secretName, "-n", namespace,
-		"-p", string(patch), "--type=merge"); err != nil {
+	if err := patchLiteLLMSecret(kubectlBinary, kubeconfigPath, stringData); err != nil {
 		return false, err
 	}
 	return true, nil

@@ -245,7 +245,7 @@ func buildAgentServiceAccount(agent *monetizeapi.Agent) *unstructured.Unstructur
 			"namespace": agent.Namespace,
 			"labels":    asAnyMap(agentLabels(agent.Name)),
 		},
-		"automountServiceAccountToken": true,
+		automountSATokenKey: false,
 	})
 	return u
 }
@@ -346,11 +346,12 @@ func buildAgentDeployment(agent *monetizeapi.Agent, configYAML string) *unstruct
 
 func buildAgentConfigInitContainer() map[string]any {
 	return map[string]any{
-		"name":            "config-seed",
-		"image":           hermesImage(),
-		"imagePullPolicy": "IfNotPresent",
-		resourcesKey:      memoryResources("32Mi", "256Mi"),
-		"command":         []any{"/bin/sh", "-ceu"},
+		"name":             "config-seed",
+		"image":            hermesImage(),  //nolint:goconst // unstructured field name
+		"imagePullPolicy":  "IfNotPresent", //nolint:goconst // unstructured field name
+		securityContextKey: restrictedContainerSecurityContext(),
+		resourcesKey:       memoryResources("32Mi", "256Mi"),
+		"command":          []any{"/bin/sh", "-ceu"}, //nolint:goconst // unstructured field name
 		"args": []any{`mkdir -p /data/.hermes
 cp /config-seed/config.yaml /data/.hermes/config.yaml
 chmod 600 /data/.hermes/config.yaml
@@ -364,11 +365,12 @@ chmod 600 /data/.hermes/config.yaml
 
 func buildAgentProfileInitContainer() map[string]any {
 	return map[string]any{
-		"name":            "profile-seed",
-		"image":           hermesImage(),
-		"imagePullPolicy": "IfNotPresent",
-		resourcesKey:      memoryResources("32Mi", "256Mi"),
-		"command":         []any{"/bin/sh", "-ceu"},
+		"name":             "profile-seed", //nolint:goconst // unstructured field name
+		"image":            hermesImage(),
+		"imagePullPolicy":  "IfNotPresent",
+		securityContextKey: restrictedContainerSecurityContext(),
+		resourcesKey:       memoryResources("32Mi", "256Mi"),
+		"command":          []any{"/bin/sh", "-ceu"},
 		"args": []any{`mkdir -p /data/.hermes/home /data/.hermes/workspace /data/.hermes/logs /data/.hermes/obol-skills
 
 seed=/profile-seed/profile.tar.gz
@@ -478,14 +480,17 @@ func agentPodSpec(agent *monetizeapi.Agent) map[string]any {
 	}
 
 	return map[string]any{
-		"serviceAccountName":           hermesServiceName,
-		"automountServiceAccountToken": true,
-		"securityContext": map[string]any{
-			"runAsNonRoot":        true,
+		"serviceAccountName": hermesServiceName,
+		automountSATokenKey:  false,
+		securityContextKey: map[string]any{
+			runAsNonRootKey:       true,
 			"runAsUser":           int64(hermesContainerUID),
 			"runAsGroup":          int64(hermesContainerGID),
-			"fsGroup":             int64(hermesContainerGID),
+			fsGroupKey:            int64(hermesContainerGID),
 			"fsGroupChangePolicy": "Always",
+			seccompProfileKey: map[string]any{
+				"type": seccompRuntimeDefault,
+			},
 		},
 		"initContainers": []any{
 			buildAgentConfigInitContainer(),
@@ -493,12 +498,13 @@ func agentPodSpec(agent *monetizeapi.Agent) map[string]any {
 		},
 		"containers": []any{
 			map[string]any{
-				"name":            hermesServiceName,
-				"image":           hermesImage(),
-				"imagePullPolicy": "IfNotPresent",
-				resourcesKey:      memoryResources(hermesMemoryRequest, hermesMemoryLimit),
-				"command":         []any{"/opt/hermes/.venv/bin/hermes"},
-				"args":            []any{"gateway", "run", "--replace"},
+				"name":             hermesServiceName,
+				"image":            hermesImage(),
+				"imagePullPolicy":  "IfNotPresent",
+				securityContextKey: restrictedContainerSecurityContext(),
+				resourcesKey:       memoryResources(hermesMemoryRequest, hermesMemoryLimit),
+				"command":          []any{"/opt/hermes/.venv/bin/hermes"},
+				"args":             []any{"gateway", "run", "--replace"},
 				"ports": []any{
 					map[string]any{"name": "http", "containerPort": int64(hermesPort)},
 				},
@@ -549,25 +555,25 @@ func agentPodSpec(agent *monetizeapi.Agent) map[string]any {
 	}
 }
 
-// Cluster CIDRs blocked by the agent NetworkPolicy's internet-egress rule.
-// These are k3s defaults and the stack's k3d/k3s configs do not override
-// them. Same stance as hermesImage(): pinned constants over host env
-// plumbing; operators running a non-default CIDR layout can patch the
-// rendered policy (or we grow controller env overrides when that becomes
-// real).
+// Private, cluster, loopback, Tailscale/CGNAT, and link-local CIDRs blocked
+// by the sub-agent NetworkPolicy's internet-egress rule.
+//
+// Paid sub-agents run with approvals.mode: "off" on behalf of untrusted
+// internet buyers and have zero Kubernetes RBAC (automountServiceAccountToken:
+// false). Blocking all RFC1918, loopback, CGNAT/Tailscale, and link-local
+// ranges prevents a prompt-injected sub-agent from reaching:
+//   - cluster pods (10.42.0.0/16) and services (10.43.0.0/16), covered by 10.0.0.0/8
+//   - Docker host gateway / host Ollama (172.17.0.1 / 192.168.65.254)
+//   - operator LAN devices (192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8)
+//   - operator Tailscale nodes (100.64.0.0/10)
+//   - cloud instance-metadata endpoints (169.254.169.254)
 const (
-	clusterPodCIDR     = "10.42.0.0/16"
-	clusterServiceCIDR = "10.43.0.0/16"
-	// Link-local (RFC 3927), which includes the cloud instance-metadata
-	// endpoint 169.254.169.254 (IMDS). Agents run semi-untrusted skill
-	// code that fetches arbitrary URLs; on a cloud node an SSRF to IMDS
-	// could exfiltrate the node's instance credentials. It is never a
-	// legitimate egress target for an agent, and excluding it does NOT
-	// affect apiserver reachability — kube-proxy DNATs kubernetes.default
-	// to the node's real (non-link-local) address. RFC1918 host/LAN ranges
-	// are deliberately left reachable: the local-first stack expects agents
-	// to reach host services (e.g. host.k3d.internal).
-	linkLocalCIDR = "169.254.0.0/16"
+	privateClassACIDR = "10.0.0.0/8"
+	privateClassBCIDR = "172.16.0.0/12"
+	privateClassCCIDR = "192.168.0.0/16"
+	cgnatCIDR         = "100.64.0.0/10"
+	loopbackCIDR      = "127.0.0.0/8"
+	linkLocalCIDR     = "169.254.0.0/16"
 )
 
 // buildAgentNetworkPolicy locks an agent business namespace down to the
@@ -575,25 +581,15 @@ const (
 // plans/agent-business-architecture.md §3.5:
 //
 //   - Ingress: paid traffic only (Traefik ForwardAuth path and the
-//     x402-verifier HandleProxy path, both restricted to the Hermes port),
+//     x402-verifier HandleProxy path, both restricted to the Hermes API port),
 //     same-namespace traffic (hermes ↔ remote-signer), and Prometheus
-//     scrapes from the monitoring namespace. Crucially, NOTHING else
-//     reaches the remote-signer (port 9000): agent A can no longer call
-//     agent B's signer or Hermes API.
-//   - Egress: kube-dns, LiteLLM (llm:4000), eRPC (erpc:80/4001), Traefik
-//     (80/443 — in-pod paid requests to other sellers go via
-//     traefik.traefik.svc), same-namespace, and the public internet via an
-//     ipBlock that excludes the cluster pod/service CIDRs. The apiserver
-//     stays reachable: kube-proxy DNATs kubernetes.default to the host
-//     process address, which lands OUTSIDE the cluster CIDRs and is
-//     therefore allowed by the internet rule — this is what makes the
-//     policy portable on k3d/Flannel where a positive apiserver allowlist
-//     is not (see the frontend-egress revert note in helmfile.yaml).
-//
-// Selected namespaces are matched on the immutable
-// kubernetes.io/metadata.name label (set by the apiserver since k8s 1.22).
-// k3s ships its embedded NetworkPolicy controller enabled, so this
-// enforces on the default stack.
+//     scrapes from the monitoring namespace (restricted to Hermes port,
+//     never remote-signer:9000).
+//   - Egress: kube-dns, LiteLLM (llm:4000), eRPC (erpc:80/4001),
+//     x402-verifier (x402:8080 for same-cluster paid x402 calls — NEVER
+//     traefik, which also serves local-only Host: obol.stack routes to
+//     obol-frontend and hermes-obol-agent), same-namespace, and the public
+//     internet excluding all private/cluster/IMDS ranges.
 func buildAgentNetworkPolicy(agent *monetizeapi.Agent) *unstructured.Unstructured {
 	nsMatch := func(name string) map[string]any {
 		return map[string]any{
@@ -621,14 +617,12 @@ func buildAgentNetworkPolicy(agent *monetizeapi.Agent) *unstructured.Unstructure
 			"ingress": []any{
 				// Same-namespace: hermes <-> remote-signer.
 				map[string]any{"from": []any{map[string]any{"podSelector": map[string]any{}}}},
-				// Paid traffic to the Hermes API only — never the signer.
+				// Paid traffic and Prometheus scrapes to the Hermes API port
+				// ONLY — never remote-signer (port 9000).
 				map[string]any{
-					"from":  []any{nsMatch("traefik"), nsMatch("x402")},
+					"from":  []any{nsMatch("traefik"), nsMatch("x402"), nsMatch("monitoring")},
 					"ports": []any{tcpPort(hermesPort)},
 				},
-				// Prometheus scrapes (any port, future-proof for hermes/
-				// signer metrics exporters).
-				map[string]any{"from": []any{nsMatch("monitoring")}},
 			},
 			"egress": []any{
 				// Same-namespace: hermes -> its own remote-signer :9000.
@@ -648,30 +642,49 @@ func buildAgentNetworkPolicy(agent *monetizeapi.Agent) *unstructured.Unstructure
 						map[string]any{"port": int64(53), "protocol": "TCP"},
 					},
 				},
-				// Inference via LiteLLM.
-				map[string]any{"to": []any{nsMatch("llm")}, "ports": []any{tcpPort(4000)}},
+				// Inference via LiteLLM (only pod app=litellm on port 4000).
+				map[string]any{
+					"to": []any{map[string]any{
+						"namespaceSelector": map[string]any{
+							"matchLabels": map[string]any{"kubernetes.io/metadata.name": "llm"},
+						},
+						"podSelector": map[string]any{
+							"matchLabels": map[string]any{appLabelKey: "litellm"},
+						},
+					}},
+					"ports": []any{tcpPort(4000)},
+				},
 				// Chain reads via eRPC (80 = JSON-RPC, 4001 = metrics/aux).
 				map[string]any{"to": []any{nsMatch("erpc")}, "ports": []any{tcpPort(80), tcpPort(4001)}},
-				// Buying from other sellers goes through Traefik's
-				// cluster-internal address (obol.stack doesn't resolve
-				// in-pod). No port constraint: NetworkPolicy ports match
-				// the post-DNAT POD port, and Traefik's are named
-				// targetPorts (web=8000, websecure=8443) that numeric
-				// rules can't address portably — the namespace boundary
-				// is the control here, and the traefik namespace is the
-				// public ingress plane anyway.
-				map[string]any{"to": []any{nsMatch("traefik")}},
+				// Same-cluster paid x402 calls go directly to x402-verifier
+				// (port 8080), NEVER through traefik (which also routes
+				// Host: obol.stack to obol-frontend and the mother agent).
+				map[string]any{
+					"to": []any{map[string]any{
+						"namespaceSelector": map[string]any{
+							"matchLabels": map[string]any{"kubernetes.io/metadata.name": staticSiteNamespace},
+						},
+						"podSelector": map[string]any{
+							"matchLabels": map[string]any{appLabelKey: x402VerifierAppName},
+						},
+					}},
+					"ports": []any{tcpPort(8080)},
+				},
 				// Public internet (skills fetching URLs, facilitators,
-				// RPCs) and — via post-DNAT host address — the apiserver.
-				// Cluster pod/service CIDRs are excluded so this never
-				// reopens cross-namespace traffic; link-local is excluded
-				// so semi-untrusted skill code cannot SSRF the cloud IMDS
-				// endpoint (169.254.169.254).
+				// public RPCs). All private RFC1918, cluster, loopback,
+				// Tailscale/CGNAT, and link-local/IMDS CIDRs are excluded.
 				map[string]any{
 					"to": []any{map[string]any{
 						"ipBlock": map[string]any{
-							"cidr":   "0.0.0.0/0",
-							"except": []any{clusterPodCIDR, clusterServiceCIDR, linkLocalCIDR},
+							"cidr": "0.0.0.0/0",
+							"except": []any{
+								privateClassACIDR,
+								privateClassBCIDR,
+								privateClassCCIDR,
+								cgnatCIDR,
+								loopbackCIDR,
+								linkLocalCIDR,
+							},
 						},
 					}},
 				},

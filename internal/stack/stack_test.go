@@ -120,9 +120,9 @@ func TestPortBlock_MatchesEmbeddedTemplate(t *testing.T) {
 	}
 
 	for _, ports := range [][2]int{{80, 80}, {443, 443}, {8080, 80}, {8443, 443}} {
-		block := portBlock(ports[0], ports[1])
+		block := portBlockWithPrefix("{{BIND_PORT_PREFIX}}", ports[0], ports[1])
 		if !strings.Contains(string(tmpl), block) {
-			t.Errorf("portBlock(%d, %d) not found in k3d-config.yaml — template may have been reformatted", ports[0], ports[1])
+			t.Errorf("portBlockWithPrefix(%d, %d) not found in k3d-config.yaml — template may have been reformatted", ports[0], ports[1])
 		}
 	}
 }

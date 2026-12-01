@@ -238,6 +238,10 @@ type RouteRule struct {
 	// carve health checks, job status pages, and wallet-gated result pages
 	// out of an otherwise paid prefix.
 	Gate string `yaml:"gate,omitempty"`
+
+	// Methods restricts this rule to the listed HTTP verbs (upper-case, e.g.
+	// ["GET", "POST"]). Empty matches any HTTP method.
+	Methods []string `yaml:"methods,omitempty"`
 }
 
 // IsFree reports whether this rule passes the payment gate. Only an

@@ -205,10 +205,44 @@ func TestRefreshInfrastructureRendersStackPlaceholders(t *testing.T) {
 			t.Fatalf("rendered defaults missing %q:\n%s", want, out)
 		}
 	}
-	for _, unexpected := range []string{"{{OLLAMA_HOST_IP}}", "{{CLUSTER_ID}}"} {
+	for _, unexpected := range []string{"{{OLLAMA_HOST_IP}}", "{{CLUSTER_ID}}", "{{LITELLM_MASTER_KEY}}"} {
 		if strings.Contains(out, unexpected) {
 			t.Fatalf("rendered defaults still contain %q:\n%s", unexpected, out)
 		}
+	}
+}
+
+func TestEnsureLiteLLMMasterKey_RandomAndPreferredOverStackID(t *testing.T) {
+	t.Setenv("OBOL_SKIP_IMAGE_DIGEST", "true")
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+
+	key1, err := EnsureLiteLLMMasterKey(cfg)
+	if err != nil {
+		t.Fatalf("EnsureLiteLLMMasterKey: %v", err)
+	}
+	if !strings.HasPrefix(key1, "sk-obol-") || len(key1) != len("sk-obol-")+64 {
+		t.Fatalf("unexpected master key format %q (len=%d)", key1, len(key1))
+	}
+	key2, err := EnsureLiteLLMMasterKey(cfg)
+	if err != nil {
+		t.Fatalf("second EnsureLiteLLMMasterKey: %v", err)
+	}
+	if key2 != key1 {
+		t.Fatalf("EnsureLiteLLMMasterKey must preserve existing key; got %q vs %q", key2, key1)
+	}
+
+	if _, err := RefreshInfrastructureIfChanged(cfg, backendK3s, "pet-name"); err != nil {
+		t.Fatalf("RefreshInfrastructureIfChanged: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "defaults", "base", "templates", "llm.yaml"))
+	if err != nil {
+		t.Fatalf("read llm.yaml: %v", err)
+	}
+	if !strings.Contains(string(data), `LITELLM_MASTER_KEY: "`+key1+`"`) {
+		t.Fatalf("llm.yaml did not render persisted random master key:\n%s", string(data))
+	}
+	if strings.Contains(string(data), "sk-obol-pet-name") {
+		t.Fatalf("llm.yaml leaked petname-derived master key when .litellm-master-key exists")
 	}
 }
 
@@ -315,5 +349,53 @@ func TestCheckPublishedImages_DevAndSkipPass(t *testing.T) {
 	t.Setenv("OBOL_SKIP_IMAGE_DIGEST", "true")
 	if err := CheckPublishedImages(); err != nil {
 		t.Fatalf("OBOL_SKIP_IMAGE_DIGEST: %v", err)
+	}
+}
+
+func TestEnsureLiteLLMMasterKeyForAdoptsLegacyKeyOnce(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+
+	key, err := EnsureLiteLLMMasterKeyFor(cfg, "happy-fox", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key != "sk-obol-happy-fox" {
+		t.Fatalf("adopted key = %q, want the pre-v0.19 sk-obol-happy-fox", key)
+	}
+	// Once recorded, the key is kept whatever the caller asks for.
+	again, err := EnsureLiteLLMMasterKeyFor(cfg, "happy-fox", false)
+	if err != nil || again != key {
+		t.Fatalf("second call = %q, %v; want %q kept", again, err, key)
+	}
+
+	fresh := &config.Config{ConfigDir: t.TempDir()}
+	random, err := EnsureLiteLLMMasterKeyFor(fresh, "happy-fox", false)
+	if err != nil || random == "sk-obol-happy-fox" || len(random) != len("sk-obol-")+64 {
+		t.Fatalf("fresh key = %q, %v; want a random 256-bit key", random, err)
+	}
+}
+
+func TestInfrastructureStampTracksMasterKey(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	before, err := infrastructureStamp(cfg, "k3d", "happy-fox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := SetLiteLLMMasterKey(cfg, "sk-obol-restored")
+	if err != nil || !changed {
+		t.Fatalf("SetLiteLLMMasterKey = %v, %v; want changed", changed, err)
+	}
+	after, err := infrastructureStamp(cfg, "k3d", "happy-fox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("stamp unchanged after the master key changed; litellm-secrets would not re-render")
+	}
+	if strings.Contains(after, "sk-obol-restored") {
+		t.Fatal("stamp contains the raw master key")
+	}
+	if again, _ := SetLiteLLMMasterKey(cfg, "sk-obol-restored"); again {
+		t.Fatal("setting the same key reported a change")
 	}
 }

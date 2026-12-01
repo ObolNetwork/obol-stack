@@ -718,8 +718,12 @@ func TestMonetizeRBAC_Parses(t *testing.T) {
 		}
 		secretsGetScoped = true
 		for _, n := range names {
-			if s, _ := n.(string); strings.Contains(s, "keystore") {
+			s, _ := n.(string)
+			if strings.Contains(s, "keystore") {
 				t.Errorf("factory secrets get must not expose wallet keystore %q", s)
+			}
+			if s == "litellm-secrets" || s == "hermes-api-server" || s == "remote-signer-auth" {
+				t.Errorf("factory secrets get/patch must not expose credential secret %q", s)
 			}
 		}
 	}

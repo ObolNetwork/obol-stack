@@ -288,9 +288,13 @@ type ServiceOfferModel struct {
 type ServiceOfferUpstream struct {
 	// Kubernetes Service name.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Service string `json:"service"`
-	// Namespace of the upstream Service.
+	// Namespace of the upstream Service (must equal metadata.namespace).
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Namespace string `json:"namespace"`
 	// Port on the upstream Service.
 	// +kubebuilder:validation:Required
@@ -300,6 +304,8 @@ type ServiceOfferUpstream struct {
 	Port int64 `json:"port"`
 	// HTTP path used for health probes against the upstream.
 	// +kubebuilder:default="/health"
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^/[A-Za-z0-9/_.-]*$`
 	HealthPath string `json:"healthPath,omitempty"`
 }
 
@@ -660,11 +666,15 @@ type RegistrationRequestStatus struct {
 	MetadataSynced              bool   `json:"metadataSynced,omitempty"`
 }
 
+// EffectiveNamespace returns the offer's own namespace so cross-namespace
+// upstream.namespace values can never redirect routing or credential lookups
+// out of metadata.namespace. Spec.Upstream.Namespace is used only as a
+// fallback for unit-test fixtures that omit ObjectMeta.Namespace.
 func (o *ServiceOffer) EffectiveNamespace() string {
-	if o.Spec.Upstream.Namespace != "" {
-		return o.Spec.Upstream.Namespace
+	if o.Namespace != "" {
+		return o.Namespace
 	}
-	return o.Namespace
+	return o.Spec.Upstream.Namespace
 }
 
 func (o *ServiceOffer) EffectivePort() int64 {

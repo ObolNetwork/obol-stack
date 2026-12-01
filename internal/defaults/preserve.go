@@ -146,7 +146,7 @@ func RefreshInfrastructure(cfg *config.Config, backendName, stackID string, opts
 	var res RefreshResult
 	defaultsDir := filepath.Join(cfg.ConfigDir, "defaults")
 
-	stamp, err := infrastructureStamp(backendName, stackID)
+	stamp, err := infrastructureStamp(cfg, backendName, stackID)
 	if err != nil {
 		return res, err
 	}

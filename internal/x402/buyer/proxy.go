@@ -278,14 +278,29 @@ func (p *Proxy) buildUpstreamHandler(name, remoteModel string, cfg UpstreamConfi
 	return bodyBufferMiddleware(rp), nil
 }
 
-func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
+const maxBuyerRequestBodyBytes = 16 << 20
+
+func readBoundedRequestBody(r *http.Request) ([]byte, int, error) {
+	if r.ContentLength > maxBuyerRequestBodyBytes {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds %d bytes", maxBuyerRequestBodyBytes)
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBuyerRequestBodyBytes+1))
+	_ = r.Body.Close()
 	if err != nil {
-		http.Error(w, "failed to read request body", http.StatusBadRequest)
+		return nil, http.StatusBadRequest, err
+	}
+	if len(body) > maxBuyerRequestBodyBytes {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds %d bytes", maxBuyerRequestBodyBytes)
+	}
+	return body, http.StatusOK, nil
+}
+
+func (p *Proxy) handleModelRequest(w http.ResponseWriter, r *http.Request) {
+	body, errStatus, err := readBoundedRequestBody(r)
+	if err != nil {
+		http.Error(w, err.Error(), errStatus)
 		return
 	}
-
-	r.Body.Close()
 
 	remoteModel, rewrittenBody, entry := p.resolveModelRequest(body)
 	if entry == nil {
@@ -365,11 +380,9 @@ func normalizeRemoteModel(model string) string {
 func bodyBufferMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil && r.Body != http.NoBody {
-			body, err := io.ReadAll(r.Body)
-			r.Body.Close()
-
+			body, errStatus, err := readBoundedRequestBody(r)
 			if err != nil {
-				http.Error(w, "failed to read request body", http.StatusBadRequest)
+				http.Error(w, err.Error(), errStatus)
 				return
 			}
 

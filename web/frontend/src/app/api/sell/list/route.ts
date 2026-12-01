@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { SellClient } from '@/lib/services/sell';
+import { rejectUntrustedRead } from '@/lib/middleware/origin-check';
 import { AgentClient } from '@/lib/services/agents';
 import { PrometheusClient } from '@/lib/services/prometheus';
 import { linkOfferToAgent } from '@/lib/services/services-join';
@@ -25,7 +26,9 @@ export const dynamic = 'force-dynamic';
  * best-effort enrichment only so the operator UI cannot drift from the
  * public storefront and partner-agent /api/services.json wire contract.
  */
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const guard = rejectUntrustedRead(request);
+  if (guard) return guard;
   try {
     const sell = new SellClient();
     const agentsClient = new AgentClient();

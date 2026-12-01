@@ -2,6 +2,7 @@ package x402
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,8 +12,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ObolNetwork/obol-stack/internal/monetizeapi"
+	"golang.org/x/sync/semaphore"
 )
 
 // BodyPolicyLiteLLM marks rules whose upstream is the seller's LiteLLM
@@ -43,6 +46,29 @@ var multiCompletionFields = []string{"n", "best_of"}
 // upstreamBodyLimit caps how much of a request body the verifier buffers to
 // apply a body policy. Larger bodies are refused (413) before payment.
 const upstreamBodyLimit = 16 << 20
+
+// Body buffering runs before payment is checked, so it is bounded by bytes,
+// not by request count, in two pools so slow large uploads can't starve
+// ordinary calls:
+//   - bodies declaring a Content-Length of at most smallBodyBytes (normal chat
+//     requests) reserve that length from smallBodyBudget;
+//   - larger or chunked bodies reserve their length (chunked: the full limit)
+//     from largeBodyBudget.
+//
+// A request that can't reserve within bodyBudgetWait gets a 503. Together the
+// pools buffer at most 64 MiB, about 128 MiB with JSON decoding, inside the
+// 256Mi verifier pod.
+const (
+	smallBodyBytes      = 256 << 10
+	smallBodyBudgetSize = 16 << 20
+	largeBodyBudgetSize = 48 << 20
+)
+
+var (
+	smallBodyBudget = semaphore.NewWeighted(smallBodyBudgetSize)
+	largeBodyBudget = semaphore.NewWeighted(largeBodyBudgetSize)
+	bodyBudgetWait  = 2 * time.Second // var for tests
+)
 
 // liteLLMCommonFields are accepted on every LiteLLM buyer path.
 var liteLLMCommonFields = []string{"model", "user"}
@@ -282,9 +308,36 @@ func readJSONObjectBody(r *http.Request) (map[string]json.RawMessage, error) {
 		return nil, &bodyPolicyError{http.StatusBadRequest, "Unsupported request body",
 			"Compressed request bodies are not accepted; send plain JSON."}
 	}
+	if r.ContentLength > upstreamBodyLimit {
+		return nil, &bodyPolicyError{
+			http.StatusRequestEntityTooLarge,
+			"Request too large",
+			fmt.Sprintf("Request body exceeds %d bytes.", upstreamBodyLimit),
+		}
+	}
 	if r.Body == nil || r.Body == http.NoBody {
 		return nil, &bodyPolicyError{http.StatusBadRequest, "Invalid request body",
 			"Request body must be a JSON object."}
+	}
+	pool, weight := smallBodyBudget, r.ContentLength
+	if r.ContentLength < 0 || r.ContentLength > smallBodyBytes {
+		pool, weight = largeBodyBudget, int64(upstreamBodyLimit)
+		if r.ContentLength > 0 {
+			weight = r.ContentLength
+		}
+	}
+	if weight > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), bodyBudgetWait)
+		err := pool.Acquire(ctx, weight)
+		cancel()
+		if err != nil {
+			return nil, &bodyPolicyError{
+				http.StatusServiceUnavailable,
+				"Busy",
+				"Too many request bodies in flight; retry shortly.",
+			}
+		}
+		defer pool.Release(weight)
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, upstreamBodyLimit+1))
 	_ = r.Body.Close()
@@ -334,4 +387,52 @@ func writeBodyPolicyError(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Allow", http.MethodPost)
 	}
 	writeErrorResponse(w, r, bpe.status, bpe.title, bpe.detail)
+}
+
+// ApplyStandaloneInferenceBodyPolicy enforces the OpenAI field allowlist (dropping
+// n, best_of, fallbacks, extra_body, custom_llm_provider, etc.), strips query
+// parameters and x-litellm-* headers, and overwrites "model" with pinnedModel
+// when pinnedModel is non-empty. Used by the standalone `obol sell inference`
+// gateway so buyers cannot swap models or multiply completions behind one payment.
+func ApplyStandaloneInferenceBodyPolicy(pinnedModel string, r *http.Request) (status int, detail string, ok bool) {
+	r.URL.RawQuery = ""
+	r.URL.ForceQuery = false
+	for name := range r.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-litellm-") {
+			r.Header.Del(name)
+		}
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return 0, "", true
+	}
+	allowed, allowedPath := liteLLMAllowedFields[strings.TrimSuffix(r.URL.Path, "/")]
+	if !allowedPath {
+		return http.StatusNotFound, "This path is not part of any published service.", false
+	}
+	doc, err := readJSONObjectBody(r)
+	if err != nil {
+		if bpe, ok := errors.AsType[*bodyPolicyError](err); ok {
+			return bpe.status, bpe.detail, false
+		}
+		return http.StatusBadRequest, err.Error(), false
+	}
+	for k := range doc {
+		if !allowed[k] {
+			delete(doc, k)
+		}
+	}
+	if m := strings.TrimSpace(pinnedModel); m != "" {
+		encoded, marshalErr := json.Marshal(m)
+		if marshalErr != nil {
+			return http.StatusInternalServerError, "could not encode pinned model", false
+		}
+		doc["model"] = encoded
+	}
+	if err := setJSONBody(r, doc); err != nil {
+		if bpe, ok := errors.AsType[*bodyPolicyError](err); ok {
+			return bpe.status, bpe.detail, false
+		}
+		return http.StatusBadRequest, err.Error(), false
+	}
+	return 0, "", true
 }

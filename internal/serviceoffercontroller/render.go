@@ -59,14 +59,28 @@ const (
 // UID/GID 1000 is the canonical non-root user available in the busybox
 // image used by both Deployments. fsGroup keeps the projected ConfigMap
 // volumes readable by the httpd process.
+const (
+	automountSATokenKey   = "automountServiceAccountToken"
+	securityContextKey    = "securityContext"
+	seccompProfileKey     = "seccompProfile"
+	seccompRuntimeDefault = "RuntimeDefault"
+	runAsNonRootKey       = "runAsNonRoot"
+	fsGroupKey            = "fsGroup"
+	runAsUserKey          = "runAsUser"
+	runAsGroupKey         = "runAsGroup"
+	appLabelKey           = "app"
+	x402VerifierAppName   = "x402-verifier"
+	httpSchemeName        = "http"
+)
+
 func restrictedPodSecurityContext() map[string]any {
 	return map[string]any{
-		"runAsNonRoot": true,
-		"runAsUser":    int64(1000),
-		"runAsGroup":   int64(1000),
-		"fsGroup":      int64(1000),
-		"seccompProfile": map[string]any{
-			"type": "RuntimeDefault",
+		runAsNonRootKey: true,
+		runAsUserKey:    int64(1000),
+		runAsGroupKey:   int64(1000),
+		fsGroupKey:      int64(1000),
+		seccompProfileKey: map[string]any{
+			"type": seccompRuntimeDefault, //nolint:goconst // unstructured field name
 		},
 	}
 }
@@ -149,13 +163,14 @@ func buildAgentIdentityRegistrationDeployment(identity *monetizeapi.AgentIdentit
 						},
 					},
 					"spec": map[string]any{
-						"securityContext": restrictedPodSecurityContext(),
+						automountSATokenKey: false,
+						securityContextKey:  restrictedPodSecurityContext(),
 						"containers": []any{
 							map[string]any{
-								"name":            "httpd",
-								"image":           staticSiteImage, //nolint:goconst // unstructured field name
-								"command":         []any{"httpd", "-f", "-p", "8080", "-h", "/www"},
-								"securityContext": restrictedContainerSecurityContext(),
+								"name":             "httpd",                                          //nolint:goconst // unstructured field name
+								"image":            staticSiteImage,                                  //nolint:goconst // unstructured field name
+								"command":          []any{"httpd", "-f", "-p", "8080", "-h", "/www"}, //nolint:goconst // unstructured field name
+								securityContextKey: restrictedContainerSecurityContext(),
 								"ports": []any{
 									map[string]any{"containerPort": int64(8080), "protocol": "TCP"},
 								},
@@ -364,13 +379,14 @@ func buildStaticSiteDeployment(contentHash string, bundles []offerBundleFile) *u
 						},
 					},
 					"spec": map[string]any{
-						"securityContext": restrictedPodSecurityContext(),
+						automountSATokenKey: false,
+						securityContextKey:  restrictedPodSecurityContext(),
 						"containers": []any{
 							map[string]any{
-								"name":            "httpd",
-								"image":           staticSiteImage,
-								"command":         []any{"httpd", "-f", "-p", "8080", "-h", "/www"},
-								"securityContext": restrictedContainerSecurityContext(),
+								"name":             "httpd",
+								"image":            staticSiteImage,
+								"command":          []any{"httpd", "-f", "-p", "8080", "-h", "/www"},
+								securityContextKey: restrictedContainerSecurityContext(),
 								"ports": []any{
 									map[string]any{"containerPort": int64(8080), "protocol": "TCP"},
 								},
@@ -1268,6 +1284,24 @@ func isConditionTrue(status monetizeapi.ServiceOfferStatus, conditionType string
 		}
 	}
 	return false
+}
+
+func statusConditionReason(status monetizeapi.ServiceOfferStatus, conditionType string) string {
+	for _, condition := range status.Conditions {
+		if condition.Type == conditionType {
+			return condition.Reason
+		}
+	}
+	return ""
+}
+
+func statusConditionMessage(status monetizeapi.ServiceOfferStatus, conditionType string) string {
+	for _, condition := range status.Conditions {
+		if condition.Type == conditionType {
+			return condition.Message
+		}
+	}
+	return ""
 }
 
 func serviceDefWithDrain(offer *monetizeapi.ServiceOffer, svc erc8004.ServiceDef) erc8004.ServiceDef {

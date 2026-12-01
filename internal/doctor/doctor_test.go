@@ -422,3 +422,31 @@ func TestOllamaBind_HintWithoutOllamaHost(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckBindExposure(t *testing.T) {
+	t.Run("informs when k3d publishes 0.0.0.0", func(t *testing.T) {
+		e := fakeEnv(t, map[string]string{
+			"docker ps": "k3d-obol-stack-happy-fox-serverlb\t0.0.0.0:8080->80/tcp\n",
+		})
+		if err := os.WriteFile(filepath.Join(e.Cfg.ConfigDir, ".stack-id"), []byte("happy-fox\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := checkBindExposure(context.Background(), e)
+		if r.Status != StatusInfo || !strings.Contains(r.Message, "0.0.0.0") || !strings.Contains(r.Hint, "DOCKER-USER") {
+			t.Fatalf("got %+v, want info mentioning 0.0.0.0 with a DOCKER-USER hint", r)
+		}
+	})
+
+	t.Run("ok when bound to 127.0.0.1", func(t *testing.T) {
+		e := fakeEnv(t, map[string]string{
+			"docker ps": "k3d-obol-stack-happy-fox-serverlb\t127.0.0.1:8080->80/tcp, 172.17.0.1:8080->80/tcp\n",
+		})
+		if err := os.WriteFile(filepath.Join(e.Cfg.ConfigDir, ".stack-id"), []byte("happy-fox\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := checkBindExposure(context.Background(), e)
+		if r.Status != StatusOK {
+			t.Fatalf("got %+v, want OK", r)
+		}
+	})
+}

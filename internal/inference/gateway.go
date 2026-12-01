@@ -22,6 +22,11 @@ type GatewayConfig struct {
 	// UpstreamURL is the upstream inference service URL (e.g., "http://localhost:11434").
 	UpstreamURL string
 
+	// ModelName, when non-empty, pins every proxied inference request's JSON
+	// "model" field to the seller's advertised model so buyers cannot invoke
+	// a larger/more expensive model hosted on the same upstream server.
+	ModelName string
+
 	// WalletAddress is the USDC recipient address for payments.
 	WalletAddress string
 
@@ -127,7 +132,7 @@ func (g *Gateway) buildHandler(upstreamURL string) (http.Handler, error) {
 	paymentMiddleware := x402pkg.NewForwardAuthMiddleware(x402pkg.ForwardAuthConfig{
 		FacilitatorURL: g.config.FacilitatorURL,
 		VerifyOnly:     g.config.VerifyOnly,
-		Extensions:     x402pkg.WithBazaar(nil, "inference", ""),
+		Extensions:     x402pkg.WithBazaar(nil, "inference", g.config.ModelName),
 		// The standalone inference gateway is in-process and settlement-aware,
 		// so a configured VerifyOnly=false is correct by design — suppress the
 		// misleading per-request warning on this path.
@@ -155,9 +160,23 @@ func (g *Gateway) buildHandler(upstreamURL string) (http.Handler, error) {
 		fmt.Fprintln(w, `{"status":"ok"}`)
 	})
 
-	// Paid inference endpoints (x402 payment).
+	// Paid inference endpoints: enforce body policy (pin model, drop n/best_of
+	// and override kwargs, bound body size) with a bounded read deadline before
+	// payment verification and proxying.
+	gatedProxy := paymentMiddleware(proxy)
+	guardedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		status, detail, ok := x402pkg.ApplyStandaloneInferenceBodyPolicy(g.config.ModelName, r)
+		_ = rc.SetReadDeadline(time.Time{})
+		if !ok {
+			http.Error(w, detail, status)
+			return
+		}
+		gatedProxy.ServeHTTP(w, r)
+	})
 	for _, route := range PaidRoutes {
-		mux.Handle(route, paymentMiddleware(proxy))
+		mux.Handle(route, guardedHandler)
 	}
 
 	// Anything outside the allowlist is not served.
@@ -179,6 +198,7 @@ func (g *Gateway) Start() error {
 		Addr:              g.config.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	listener, err := net.Listen("tcp", g.config.ListenAddr)

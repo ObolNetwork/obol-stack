@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { PurchasesClient } from '@/lib/services/purchases';
+import { rejectUntrustedRead } from '@/lib/middleware/origin-check';
 import { SellClient } from '@/lib/services/sell';
 import { PrometheusClient } from '@/lib/services/prometheus';
 import { chainLookupAliases } from '@/lib/marketplace/chain';
@@ -24,7 +25,9 @@ export const dynamic = 'force-dynamic';
  * x402 sellers (no matching ServiceOffer) get `settlement.lastSettlementUnix`
  * set to null so the drawer renders the empty state.
  */
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const guard = rejectUntrustedRead(request);
+  if (guard) return guard;
   try {
     const client = new PurchasesClient();
     const purchases = await client.listPurchaseRequests();

@@ -282,6 +282,26 @@ func TestRemoteTransactOpts(t *testing.T) {
 	assertJSONString(t, body, "data", "0xdeadbeef")
 }
 
+func TestRemoteSigner_WithAuthTokenSendsBearerHeader(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(keysResponse{
+			Keys: []string{"0x1111111111111111111111111111111111111111"},
+		})
+	}))
+	defer srv.Close()
+
+	signer := NewRemoteSignerWithToken(srv.URL, "secret-signer-token")
+	if _, err := signer.GetAddress(context.Background()); err != nil {
+		t.Fatalf("GetAddress: %v", err)
+	}
+	if gotAuth != "Bearer secret-signer-token" {
+		t.Fatalf("Authorization = %q, want Bearer secret-signer-token", gotAuth)
+	}
+}
+
 func assertJSONString(t *testing.T, body map[string]json.RawMessage, field, want string) {
 	t.Helper()
 	raw, ok := body[field]

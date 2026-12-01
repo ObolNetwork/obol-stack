@@ -93,6 +93,9 @@ describe('parseCreateSellRequest', () => {
     expectError({ ...http, healthPath: 'health' }, /Invalid healthPath/);
     expectError({ ...http, healthPath: '/he alth' }, /Invalid healthPath/);
     expectError({ ...http, healthPath: '/x\n' }, /Invalid healthPath/);
+    expectError({ ...http, healthPath: '@169.254.169.254/latest' }, /Invalid healthPath/);
+    expectError({ ...http, healthPath: '//evil.example.com/x' }, /Invalid healthPath/);
+    expectError({ ...http, healthPath: '/health/../admin' }, /Invalid healthPath/);
     assert.equal(
       parseCreateSellRequest({ ...http, healthPath: '/health/readiness?x=1' })
         .ok,

@@ -61,31 +61,53 @@ func TestBuildAgentNetworkPolicy_IsolationInvariants(t *testing.T) {
 		t.Error("paid-traffic ingress must be restricted to the Hermes port 8642")
 	}
 
-	// Egress: cluster CIDRs excluded from the internet rule.
-	for _, cidr := range []string{clusterPodCIDR, clusterServiceCIDR} {
+	// Egress: all private RFC1918 (incl. 10.42/16 pod CIDR & 10.43/16 service
+	// CIDR under 10.0.0.0/8, plus Docker bridge/host Ollama under 172.16/12
+	// and LAN under 192.168/16), CGNAT/Tailscale, loopback, and link-local/IMDS
+	// must be excluded from the public internet rule.
+	for _, cidr := range []string{
+		privateClassACIDR,
+		privateClassBCIDR,
+		privateClassCCIDR,
+		cgnatCIDR,
+		loopbackCIDR,
+		linkLocalCIDR,
+	} {
 		if !strings.Contains(body, cidr) {
-			t.Errorf("internet egress rule must except cluster CIDR %s", cidr)
+			t.Errorf("internet egress rule must except CIDR %s", cidr)
 		}
 	}
 	if !strings.Contains(body, `"cidr":"0.0.0.0/0"`) {
-		t.Error("egress must allow the public internet (0.0.0.0/0 with cluster excepts)")
+		t.Error("egress must allow the public internet (0.0.0.0/0 with private/cluster excepts)")
 	}
-	// In-cluster egress allowlist: inference, chain reads, buying via
-	// Traefik, DNS.
-	for _, ns := range []string{"llm", "erpc", "kube-system"} {
+	// In-cluster egress allowlist: inference (litellm:4000), chain reads (erpc),
+	// same-cluster paid calls (x402-verifier:8080), and DNS.
+	for _, ns := range []string{"llm", "erpc", "x402", "kube-system"} {
 		if !strings.Contains(body, `"kubernetes.io/metadata.name":"`+ns+`"`) {
 			t.Errorf("expected egress namespace selector for %q", ns)
 		}
 	}
+	// CRITICAL: traefik must NEVER appear in egress rules — Traefik serves
+	// local-only Host: obol.stack routes (obol-frontend, hermes-obol-agent)
+	// on the same listener, which would let a prompt-injected sub-agent pivot
+	// to the operator dashboard and mother agent.
+	egressRules, _ := spec["egress"].([]any)
+	egressJSON, _ := json.Marshal(egressRules)
+	if strings.Contains(string(egressJSON), `"traefik"`) {
+		t.Errorf("sub-agent egress must never allow traefik (Host: obol.stack escalation): %s", string(egressJSON))
+	}
+	// Ingress rules from cross-namespace peers (incl. monitoring) must carry
+	// an explicit port restriction so monitoring cannot reach remote-signer:9000.
+	ingressRules, _ := spec["ingress"].([]any)
+	for i, ir := range ingressRules {
+		ruleMap, _ := ir.(map[string]any)
+		fromJSON, _ := json.Marshal(ruleMap["from"])
+		if strings.Contains(string(fromJSON), "namespaceSelector") && ruleMap["ports"] == nil {
+			t.Errorf("cross-namespace ingress rule %d must restrict ports (never expose remote-signer:9000): %s", i, string(fromJSON))
+		}
+	}
 	if !strings.Contains(body, `"port":4000`) {
 		t.Error("egress must allow LiteLLM on llm:4000")
-	}
-
-	// Link-local (incl. the cloud IMDS endpoint 169.254.169.254) must be
-	// excepted from the internet rule so semi-untrusted skill code cannot
-	// SSRF instance-metadata credentials on a cloud node.
-	if !strings.Contains(body, linkLocalCIDR) {
-		t.Errorf("internet egress rule must except link-local %s (IMDS hardening)", linkLocalCIDR)
 	}
 
 	// DNS must be reachable or the agent is dead: the kube-dns podSelector

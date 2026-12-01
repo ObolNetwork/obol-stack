@@ -73,4 +73,24 @@ describe('buildServiceOfferBody', () => {
     assert.equal(body.spec.upstream, undefined);
     assert.equal(body.spec.path, '/services/rc13-test');
   });
+
+  it('pins spec.model with litellm runtime when http offer fronts litellm', () => {
+    const body = buildServiceOfferBody({
+      name: 'litellm-chat',
+      namespace: 'llm',
+      type: 'http',
+      model: 'qwen3.5:9b',
+      wallet: '0x1111111111111111111111111111111111111111',
+      chain: 'base',
+      pricePerRequest: '0.001',
+      upstream: 'litellm',
+      port: 4000,
+      healthPath: '/health/readiness',
+    });
+
+    assert.deepEqual(body.spec.model, {
+      name: 'qwen3.5:9b',
+      runtime: 'litellm',
+    });
+  });
 });

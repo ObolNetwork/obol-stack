@@ -17,7 +17,9 @@ func testServer(t *testing.T) *Server {
 		t.Fatalf("OpenStore: %v", err)
 	}
 	t.Cleanup(func() { store.Close() })
-	return NewServer(store)
+	srv := NewServer(store)
+	srv.allowPrivateWebhooks = true
+	return srv
 }
 
 // submit posts a gated async request the way the verifier does: contract
@@ -397,6 +399,39 @@ func TestJobFailureSummary_OnlyStableReasons(t *testing.T) {
 	} {
 		if got := jobFailureSummary(&tc.job); got != tc.want {
 			t.Errorf("jobFailureSummary(%q) = %q, want %q", tc.job.Error, got, tc.want)
+		}
+	}
+}
+
+func TestBroker_RejectsInternalCallbackURL(t *testing.T) {
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	// Default production server: allowPrivateWebhooks is false.
+	srv := NewServer(store)
+
+	for _, bad := range []string{
+		"http://127.0.0.1:8080/hook",
+		"http://localhost/hook",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://x402-buyer.llm.svc.cluster.local:8402/admin/remove",
+		"http://obol.stack:8080/api/agents/token",
+		"http://192.168.1.10/hook",
+		"http://100.100.100.100/hook",
+		"file:///etc/passwd",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/submit", strings.NewReader(`{"callbackUrl":"`+bad+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderUpstreamURL, "http://upstream:8080")
+		req.Header.Set(HeaderOffer, "sec/audit")
+		req.Header.Set(HeaderPayTo, "0xseller00000000000000000000000000000000ff")
+		req.Header.Set(HeaderPaymentPayer, "0xbuyer")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("callbackUrl %q: status = %d, want 400", bad, w.Code)
 		}
 	}
 }

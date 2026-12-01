@@ -152,8 +152,8 @@ func TestBuildCustomEndpointEntry(t *testing.T) {
 		if entry.LiteLLMParams.APIBase != "http://host.k3d.internal:8000/v1" {
 			t.Errorf("api_base = %q", entry.LiteLLMParams.APIBase)
 		}
-		if entry.LiteLLMParams.APIKey != "secret-key" {
-			t.Errorf("api_key = %q, want secret-key", entry.LiteLLMParams.APIKey)
+		if entry.LiteLLMParams.APIKey != "os.environ/CUSTOM_QWEN36_FAST_API_KEY" {
+			t.Errorf("api_key = %q, want os.environ/CUSTOM_QWEN36_FAST_API_KEY (never plaintext in ConfigMap)", entry.LiteLLMParams.APIKey)
 		}
 		if entry.LiteLLMParams.ExtraBody != nil {
 			t.Errorf("extra_body = %+v, want nil by default", entry.LiteLLMParams.ExtraBody)

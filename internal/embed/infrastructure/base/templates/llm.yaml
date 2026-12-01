@@ -187,7 +187,7 @@ metadata:
   namespace: llm
 type: Opaque
 stringData:
-  LITELLM_MASTER_KEY: "sk-obol-{{CLUSTER_ID}}"
+  LITELLM_MASTER_KEY: "{{LITELLM_MASTER_KEY}}"
 
 ---
 # x402-buyer maintains consumed-nonce state in /state/consumed.json.
@@ -262,6 +262,7 @@ spec:
         #   is a gapless surge, not an outage.
         secret.reloader.stakater.com/reload: "litellm-secrets"
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
       # PSS Restricted: pod-level identity. UID/GID 65532 is the nonroot
       # distroless convention; the Obol LiteLLM fork's working dirs are
@@ -435,6 +436,7 @@ spec:
       # No Reloader annotations: x402-buyer-config/x402-buyer-auths changes
       # are hot-reloaded via /admin/reload (CLAUDE.md pitfall 7).
     spec:
+      automountServiceAccountToken: false
       # PSS Restricted. UID/GID 1000 (not the 65532 distroless default): on
       # fresh clusters the StorageClass provisions local PVs where kubelet
       # applies fsGroup and any UID works, but clusters UPGRADED in place
@@ -620,3 +622,40 @@ spec:
     - port: http
       path: /metrics/
       interval: 30s
+
+---
+# Ingress isolation for x402-buyer: pre-signed payment vouchers may only be
+# spent via LiteLLM (paid/*), reloaded/probed by serviceoffer-controller and
+# the mother Hermes agent (buy.py), or scraped by Prometheus. Untrusted
+# sub-agents, public edge pods, and app deployments cannot reach :8402.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: x402-buyer-ingress
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: x402-buyer
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: litellm
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: x402
+          podSelector:
+            matchLabels:
+              app: serviceoffer-controller
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: hermes-obol-agent
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 8402
+          protocol: TCP

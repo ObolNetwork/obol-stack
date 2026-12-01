@@ -199,7 +199,8 @@ jobs:
             | xargs -0 sed -i \
               -e 's/{{OLLAMA_HOST_IP}}/127.0.0.1/g' \
               -e 's/{{OLLAMA_HOST}}/localhost/g' \
-              -e 's/{{CLUSTER_ID}}/ci-helm-smoke/g'
+              -e 's/{{CLUSTER_ID}}/ci-helm-smoke/g' \
+              -e 's/{{LITELLM_MASTER_KEY}}/sk-obol-ci-helm-smoke/g'
 
       - name: helm template ./base (+ duplicate object check)
         run: |

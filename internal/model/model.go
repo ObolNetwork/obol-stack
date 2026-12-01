@@ -355,10 +355,7 @@ func PatchLiteLLMProvider(cfg *config.Config, u *ui.UI, provider, apiKey string,
 	if envVar != "" && apiKey != "" {
 		u.Infof("Setting %s API key", provider)
 
-		patchJSON := fmt.Sprintf(`{"stringData":{"%s":"%s"}}`, envVar, apiKey)
-		if err := kubectl.RunSilent(kubectlBinary, kubeconfigPath,
-			"patch", "secret", secretName, "-n", namespace,
-			"-p", patchJSON, "--type=merge"); err != nil {
+		if err := patchLiteLLMSecret(kubectlBinary, kubeconfigPath, map[string]string{envVar: apiKey}); err != nil {
 			return fmt.Errorf("failed to patch secret: %w", err)
 		}
 	}
@@ -371,6 +368,42 @@ func PatchLiteLLMProvider(cfg *config.Config, u *ui.UI, provider, apiKey string,
 
 	// 3. Patch ConfigMap with new model_list entries
 	return PatchLiteLLMEntries(cfg, u, entries)
+}
+
+// patchLiteLLMSecret merges stringData keys into Secret/litellm-secrets via
+// stdin (--patch-file=/dev/stdin) so API keys never appear in process argv or
+// suffer unescaped JSON interpolation.
+func patchLiteLLMSecret(kubectlBinary, kubeconfigPath string, stringData map[string]string) error {
+	patchBytes, err := json.Marshal(map[string]any{"stringData": stringData})
+	if err != nil {
+		return err
+	}
+	return kubectl.RunSilentStdin(kubectlBinary, kubeconfigPath, patchBytes,
+		"patch", "secret", secretName, "-n", namespace,
+		"--type=merge", "--patch-file=/dev/stdin")
+}
+
+// customEndpointSecretEnvVar derives a deterministic env-var key in
+// Secret/litellm-secrets for a custom endpoint model so custom API keys are
+// never stored in plaintext inside ConfigMap/litellm-config.
+func customEndpointSecretEnvVar(modelName string) string {
+	var b strings.Builder
+	b.WriteString("CUSTOM_")
+	lastUnderscore := true
+	for _, r := range strings.ToUpper(modelName) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastUnderscore = false
+		} else if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	out := strings.TrimSuffix(b.String(), "_")
+	if out == "CUSTOM" {
+		out = "CUSTOM_ENDPOINT"
+	}
+	return out + "_API_KEY"
 }
 
 // PatchLiteLLMEntries merges precomputed ModelEntry values into the
@@ -956,13 +989,30 @@ func AddCustomEndpointWithOptions(cfg *config.Config, u *ui.UI, endpoint, modelN
 
 	entry := buildCustomEndpointEntryWithOptions(modelName, clusterEndpoint, apiKey, options)
 
+	if apiKey != "" {
+		envVar := customEndpointSecretEnvVar(modelName)
+		if err := patchLiteLLMSecret(kubectlBinary, kubeconfigPath, map[string]string{envVar: apiKey}); err != nil {
+			return fmt.Errorf("failed to store custom endpoint API key in Secret: %w", err)
+		}
+	}
+
 	u.Infof("Adding custom endpoint (model: %s) to LiteLLM config", modelName)
 
 	if err := patchLiteLLMConfig(kubectlBinary, kubeconfigPath, []ModelEntry{entry}); err != nil {
 		return fmt.Errorf("failed to update LiteLLM config: %w", err)
 	}
 
-	// Hot-add via API (no restart needed).
+	// When an API key was stored in litellm-secrets, roll LiteLLM so the new
+	// os.environ/<VAR> reference resolves in-pod (maxUnavailable: 0 = gapless).
+	if apiKey != "" {
+		if err := RestartLiteLLM(cfg, u, modelName); err != nil {
+			return err
+		}
+		u.Successf("Custom endpoint added (model: %s)", modelName)
+		return nil
+	}
+
+	// Keyless custom endpoints can hot-add via API (no restart needed).
 	if err := hotAddModels(cfg, u, []ModelEntry{entry}); err != nil {
 		u.Warnf("Hot-add failed, falling back to restart: %v", err)
 		return RestartLiteLLM(cfg, u, modelName)
@@ -1515,19 +1565,23 @@ func buildCustomEndpointEntry(modelName, clusterEndpoint, apiKey string) ModelEn
 // validates by probing <endpoint>/chat/completions, and discovery only
 // registers endpoints that answered <base>/v1/models (and appends /v1).
 func buildCustomEndpointEntryWithOptions(modelName, clusterEndpoint, apiKey string, options CustomEndpointOptions) ModelEntry {
-	entry := ModelEntry{
+	keyRef := "none"
+	if apiKey != "" {
+		if strings.HasPrefix(apiKey, "os.environ/") {
+			keyRef = apiKey
+		} else {
+			keyRef = "os.environ/" + customEndpointSecretEnvVar(modelName)
+		}
+	}
+	return ModelEntry{
 		ModelName: modelName,
 		LiteLLMParams: LiteLLMParams{
 			Model:     "openai/" + modelName,
 			APIBase:   clusterEndpoint,
-			APIKey:    apiKey,
+			APIKey:    keyRef,
 			ExtraBody: options.extraBody(),
 		},
 	}
-	if apiKey == "" {
-		entry.LiteLLMParams.APIKey = "none"
-	}
-	return entry
 }
 
 // patchLiteLLMConfig reads the current config.yaml from the ConfigMap,

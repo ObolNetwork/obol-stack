@@ -3,6 +3,8 @@ package defaults
 import (
 	"os/exec"
 	"testing"
+
+	"github.com/ObolNetwork/obol-stack/internal/config"
 )
 
 // A new commit must change the dev stamp, or `stack up` keeps the previous
@@ -21,14 +23,14 @@ func TestInfrastructureStampTracksDevCommit(t *testing.T) {
 	git("init", "-q")
 	git("commit", "-q", "--allow-empty", "-m", "one")
 
-	first, err := infrastructureStamp("k3d", "id")
+	first, err := infrastructureStamp(&config.Config{ConfigDir: t.TempDir()}, "k3d", "id")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	git("commit", "-q", "--allow-empty", "-m", "two")
 
-	second, err := infrastructureStamp("k3d", "id")
+	second, err := infrastructureStamp(&config.Config{ConfigDir: t.TempDir()}, "k3d", "id")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,12 +1,14 @@
 package stackbackup
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
+	stackdefaults "github.com/ObolNetwork/obol-stack/internal/defaults"
 	"github.com/ObolNetwork/obol-stack/internal/fsutil"
 	"github.com/ObolNetwork/obol-stack/internal/kubectl"
 	"github.com/ObolNetwork/obol-stack/internal/ui"
@@ -157,6 +159,39 @@ func applyCluster(cfg *config.Config, srcDir string, u *ui.UI) {
 			continue
 		}
 		u.Detail("Applied", file)
+		if file == "litellm-secrets.json" {
+			syncRestoredMasterKey(cfg, data, u)
+		}
+	}
+}
+
+// syncRestoredMasterKey makes the stack's recorded LiteLLM master key follow
+// the litellm-secrets just restored, so agents re-rendered after the import
+// (and later stack ups) use the key LiteLLM actually holds. Archives from
+// before v0.19 carry the legacy sk-obol-<stackID> key.
+func syncRestoredMasterKey(cfg *config.Config, secretJSON []byte, u *ui.UI) {
+	var secret struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(secretJSON, &secret); err != nil {
+		return
+	}
+	encoded := secret.Data["LITELLM_MASTER_KEY"]
+	if encoded == "" {
+		return
+	}
+	key, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		u.Warnf("Could not read the restored LiteLLM master key: %v", err)
+		return
+	}
+	changed, err := stackdefaults.SetLiteLLMMasterKey(cfg, string(key))
+	if err != nil {
+		u.Warnf("Could not record the restored LiteLLM master key: %v", err)
+		return
+	}
+	if changed {
+		u.Detail("Restored", "LiteLLM master key (from the archive)")
 	}
 }
 

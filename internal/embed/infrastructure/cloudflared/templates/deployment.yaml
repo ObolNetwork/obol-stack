@@ -68,8 +68,23 @@ spec:
       labels:
         app.kubernetes.io/name: cloudflared
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # cloudflared's image runs as distroless nonroot; pin it numerically so
+        # runAsNonRoot is verifiable whatever USER form the image uses.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: cloudflared
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
           args:
             - tunnel
@@ -87,8 +102,6 @@ spec:
             - "$(TUNNEL_ID)"
             {{- else if $useRemote }}
             - run
-            - --token
-            - "$(TUNNEL_TOKEN)"
             {{- else }}
             - --url
             - {{ .Values.quickTunnel.url | quote }}

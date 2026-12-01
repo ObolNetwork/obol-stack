@@ -4,6 +4,7 @@ import { afterEach, describe, it } from 'node:test';
 import {
   rejectCrossOrigin,
   rejectCrossOriginCredentialRead,
+  rejectUntrustedRead,
 } from './origin-check.ts';
 
 function makeRequest(method, headers = {}) {
@@ -247,5 +248,63 @@ describe('rejectCrossOriginCredentialRead', () => {
   it('still lets OPTIONS preflight pass', () => {
     const res = rejectCrossOriginCredentialRead(makeRequest('OPTIONS'));
     assert.equal(res, null);
+  });
+});
+
+describe('rejectUntrustedRead', () => {
+  afterEach(() => {
+    delete process.env.OBOL_FRONTEND_ALLOWED_ORIGINS;
+  });
+
+  it('allows same-origin GET on obol.stack without Origin header', () => {
+    const res = rejectUntrustedRead(
+      new Request('http://obol.stack:8080/api/tunnel', { method: 'GET' })
+    );
+    assert.equal(res, null);
+  });
+
+  it('blocks DNS-rebinding GET with untrusted Host header', () => {
+    const res = rejectUntrustedRead(
+      new Request('http://0.0.0.0:3000/api/tunnel', {
+        method: 'GET',
+        headers: { host: 'rebind.evil.com:3000' },
+      })
+    );
+    assert.notEqual(res, null);
+    assert.equal(res.status, 403);
+  });
+
+  it('allows obol.stack Host when request.url carries the bind address', () => {
+    // A standalone build can report request.url as http://0.0.0.0:3000/...;
+    // only the Host header is meaningful.
+    const res = rejectUntrustedRead(
+      new Request('http://0.0.0.0:3000/api/tunnel', {
+        method: 'GET',
+        headers: { host: 'obol.stack' },
+      })
+    );
+    assert.equal(res, null);
+  });
+
+  it('blocks cross-site Sec-Fetch-Site GET', () => {
+    const res = rejectUntrustedRead(
+      new Request('http://obol.stack:8080/api/tunnel', {
+        method: 'GET',
+        headers: { 'sec-fetch-site': 'cross-site' },
+      })
+    );
+    assert.notEqual(res, null);
+    assert.equal(res.status, 403);
+  });
+
+  it('blocks cross-origin GET with evil Origin header', () => {
+    const res = rejectUntrustedRead(
+      new Request('http://obol.stack:8080/api/dashboard', {
+        method: 'GET',
+        headers: { origin: 'https://evil.example.com' },
+      })
+    );
+    assert.notEqual(res, null);
+    assert.equal(res.status, 403);
   });
 });

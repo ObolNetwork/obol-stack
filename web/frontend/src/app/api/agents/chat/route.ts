@@ -22,12 +22,9 @@ export async function POST(request: NextRequest) {
       messages,
       stream = false,
       sessionId,
-      runtime: _runtime,
-      instanceId: _instanceId,
-      ...otherParams
+      temperature,
+      max_tokens,
     } = body;
-    void _runtime;
-    void _instanceId;
 
     if (typeof instanceId !== 'string' || !isDns1123Label(instanceId)) {
       return NextResponse.json(
@@ -89,15 +86,22 @@ export async function POST(request: NextRequest) {
       headers['X-Hermes-Session-Id'] = sessionId.trim();
     }
 
+    const chatPayload: Record<string, unknown> = {
+      model,
+      messages,
+      stream: Boolean(stream),
+    };
+    if (typeof temperature === 'number' && Number.isFinite(temperature)) {
+      chatPayload.temperature = temperature;
+    }
+    if (typeof max_tokens === 'number' && Number.isInteger(max_tokens) && max_tokens > 0) {
+      chatPayload.max_tokens = max_tokens;
+    }
+
     const agentResponse = await fetch(`${url}/v1/chat/completions`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model,
-        messages,
-        stream,
-        ...otherParams,
-      }),
+      body: JSON.stringify(chatPayload),
     });
 
     if (!agentResponse.ok) {

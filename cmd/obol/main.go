@@ -150,9 +150,20 @@ func newRootCommand(cfg *config.Config) *cli.Command {
 								Usage:   "Memory cap for the k3d node, without swap: a size such as 22g, auto (Docker's memory minus 4-8 GiB) or off. Applies when the cluster is created",
 								Sources: cli.EnvVars(stack.NodeMemoryEnv),
 							},
+							&cli.StringFlag{
+								Name:    "bind-address",
+								Usage:   "Host IP addresses for the k3d cluster API and ingress ports, comma-separated (default 127.0.0.1, plus the docker0 bridge address on Linux). Applies when the cluster is created",
+								Sources: cli.EnvVars(stack.BindAddressEnv),
+							},
 						},
 						Action: func(ctx context.Context, cmd *cli.Command) error {
-							return stack.Init(cfg, getUI(cmd), cmd.Bool("force"), cmd.String("backend"), cmd.Bool("yes"), cmd.String("node-memory"))
+							return stack.Init(cfg, getUI(cmd), stack.InitOptions{
+								Force:       cmd.Bool("force"),
+								Backend:     cmd.String("backend"),
+								SkipConfirm: cmd.Bool("yes"),
+								NodeMemory:  cmd.String("node-memory"),
+								BindAddress: cmd.String("bind-address"),
+							})
 						},
 					},
 					{

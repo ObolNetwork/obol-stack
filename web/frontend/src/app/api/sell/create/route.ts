@@ -13,14 +13,58 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const ALLOWED_NAMESPACES = new Set<string>(['demo', 'llm']);
-const ALLOWED_NAMESPACE_PATTERNS = [
-  /^hermes-[a-z0-9-]+$/,
-  /^agent-[a-z0-9-]+$/,
+const ALLOWED_NAMESPACE_PATTERNS = [/^agent-[a-z0-9-]+$/];
+
+const FORBIDDEN_SERVICES = new Set<string>([
+  'kubernetes',
+  'kube-dns',
+  'remote-signer',
+  'web3signer',
+  'x402-buyer',
+  'x402-verifier',
+  'job-broker',
+  'obol-frontend',
+  'charon',
+  'charon-cluster',
+  'charon-relay',
+  'dv-pod',
+  'ethereum-beacon',
+  'ethereum-metrics',
+]);
+
+const FORBIDDEN_SERVICE_TOKENS = [
+  'validator',
+  'signer',
+  'keystore',
+  'charon',
+  'dv-pod',
+  'x402-buyer',
 ];
+
+const FORBIDDEN_PORTS = new Set<number>([
+  3600, 3610, 3620, 3630, 3640, 5051, 5052, 5054, 5062, 6443, 7500, 8545, 8546,
+  8551, 9000, 9001, 10250, 30303,
+]);
 
 function isAllowedNamespace(ns: string): boolean {
   if (ALLOWED_NAMESPACES.has(ns)) return true;
   return ALLOWED_NAMESPACE_PATTERNS.some(re => re.test(ns));
+}
+
+function isForbiddenUpstream(service: string, port: number): string | null {
+  const lower = service.toLowerCase();
+  if (FORBIDDEN_SERVICES.has(lower)) {
+    return `Upstream service "${service}" is protected and cannot be exposed`;
+  }
+  for (const token of FORBIDDEN_SERVICE_TOKENS) {
+    if (lower.includes(token)) {
+      return `Upstream service "${service}" is a protected ${token} workload`;
+    }
+  }
+  if (FORBIDDEN_PORTS.has(port)) {
+    return `Upstream port ${port} is a protected internal port and cannot be exposed`;
+  }
+  return null;
 }
 
 /**
@@ -91,10 +135,51 @@ export async function POST(request: NextRequest) {
     if (!isAllowedNamespace(targetNamespace)) {
       return NextResponse.json(
         {
-          error: `Namespace "${targetNamespace}" is not allowed (allowed: demo, llm, hermes-*, agent-*).`,
+          error: `Namespace "${targetNamespace}" is not allowed (allowed: demo, llm, agent-*).`,
         },
         { status: 400 }
       );
+    }
+
+    const effectiveUpstream = isAgent
+      ? undefined
+      : isInference
+        ? name
+        : upstream || 'litellm';
+    const effectivePort = isAgent
+      ? undefined
+      : isInference
+        ? 8402
+        : port || 4000;
+
+    if (effectiveUpstream && effectivePort !== undefined) {
+      const forbiddenReason = isForbiddenUpstream(
+        effectiveUpstream,
+        effectivePort
+      );
+      if (forbiddenReason) {
+        return NextResponse.json({ error: forbiddenReason }, { status: 400 });
+      }
+    }
+
+    const isLiteLLMHttp =
+      serviceType === 'http' &&
+      effectiveUpstream?.toLowerCase() === 'litellm';
+    if (isLiteLLMHttp && !model) {
+      return NextResponse.json(
+        { error: 'Missing required field for LiteLLM HTTP listings: model' },
+        { status: 400 }
+      );
+    }
+
+    if (isAgent) {
+      const refNs = agentRef?.namespace ?? targetNamespace;
+      if (refNs !== targetNamespace) {
+        return NextResponse.json(
+          { error: 'agentRef.namespace must match target namespace' },
+          { status: 400 }
+        );
+      }
     }
 
     const client = new SellClient();
@@ -113,7 +198,8 @@ export async function POST(request: NextRequest) {
       token: paymentToken,
       asset,
       pricePerRequest,
-      model: isInference ? model : undefined,
+      model: isInference || isLiteLLMHttp ? model : undefined,
+      modelRuntime: isLiteLLMHttp ? 'litellm' : undefined,
       agentRef: isAgent
         ? {
             name: agentRef?.name ?? name,
@@ -122,12 +208,8 @@ export async function POST(request: NextRequest) {
         : undefined,
       skills: isAgent ? skills : undefined,
       description: isAgent && description ? description : undefined,
-      upstream: isAgent
-        ? undefined
-        : isInference
-          ? name
-          : upstream || 'litellm',
-      port: isAgent ? undefined : isInference ? 8402 : port || 4000,
+      upstream: effectiveUpstream,
+      port: effectivePort,
       healthPath: isAgent
         ? undefined
         : isInference

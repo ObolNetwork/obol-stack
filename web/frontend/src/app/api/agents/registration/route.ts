@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { AgentClient } from '@/lib/services/agents';
+import { rejectUntrustedRead } from '@/lib/middleware/origin-check';
 import {
   AGENT_REGISTRATION_PATH,
   publicResourceUrl,
@@ -14,7 +15,9 @@ export const dynamic = 'force-dynamic';
  * URL. Returns null only when the document is not published; upstream failures
  * are surfaced as errors so the UI does not mislabel connectivity as absence.
  */
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const guard = rejectUntrustedRead(request);
+  if (guard) return guard;
   try {
     const agentClient = new AgentClient();
     const tunnelURL = await agentClient.getTunnelURL();

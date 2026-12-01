@@ -8,6 +8,7 @@ import (
 
 	"github.com/ObolNetwork/obol-stack/internal/config"
 	stackdefaults "github.com/ObolNetwork/obol-stack/internal/defaults"
+	"github.com/ObolNetwork/obol-stack/internal/embed"
 	"github.com/ObolNetwork/obol-stack/internal/ui"
 )
 
@@ -218,6 +219,8 @@ func TestK3dBackendInit(t *testing.T) {
 	}
 
 	b := &K3dBackend{}
+	stubBridgeAddr(t, "")
+	t.Setenv(BindAddressEnv, "")
 
 	u := ui.New(false)
 	if err := b.Init(cfg, u, "test-stack", false); err != nil {
@@ -255,6 +258,146 @@ func TestK3dBackendInit(t *testing.T) {
 	// Verify paths are absolute
 	if !strings.Contains(content, tmpDir) {
 		t.Errorf("Config does not contain absolute data dir path %q", tmpDir)
+	}
+
+	// Verify loopback bind defaults on both kubeAPI and ingress ports.
+	if !strings.Contains(content, `hostIP: "127.0.0.1"`) {
+		t.Errorf("k3d config missing loopback kubeAPI hostIP:\n%s", content)
+	}
+	if !strings.Contains(content, "127.0.0.1:") {
+		t.Errorf("k3d config missing 127.0.0.1: ingress port prefix:\n%s", content)
+	}
+}
+
+func stubBridgeAddr(t *testing.T, addr string) {
+	t.Helper()
+	orig := defaultBridgeAddrFn
+	defaultBridgeAddrFn = func() string { return addr }
+	t.Cleanup(func() { defaultBridgeAddrFn = orig })
+}
+
+func TestResolveBindAddresses(t *testing.T) {
+	t.Setenv(BindAddressEnv, "")
+
+	stubBridgeAddr(t, "")
+	got, err := resolveBindAddresses("")
+	if err != nil || len(got) != 1 || got[0].String() != "127.0.0.1" {
+		t.Fatalf("default without docker0 = %v, %v; want [127.0.0.1]", got, err)
+	}
+
+	stubBridgeAddr(t, "172.17.0.1")
+	got, err = resolveBindAddresses("")
+	if err != nil || len(got) != 2 || got[1].String() != "172.17.0.1" {
+		t.Fatalf("default with docker0 = %v, %v; want [127.0.0.1 172.17.0.1]", got, err)
+	}
+
+	t.Setenv(BindAddressEnv, "0.0.0.0")
+	got, err = resolveBindAddresses("")
+	if err != nil || len(got) != 1 || !got[0].IsUnspecified() {
+		t.Fatalf("env 0.0.0.0 = %v, %v", got, err)
+	}
+
+	got, err = resolveBindAddresses(" 127.0.0.1 , 127.0.0.1,::1 ")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("dedup list = %v, %v; want 2 addresses", got, err)
+	}
+
+	for _, bad := range []string{"not-an-ip", "0.0.0.0,127.0.0.1", ",", "localhost"} {
+		if _, err := resolveBindAddresses(bad); err == nil {
+			t.Errorf("resolveBindAddresses(%q) = nil error, want error", bad)
+		}
+	}
+}
+
+func TestApplyBindAddresses_ExtraAddressGetsIngressAndAPI(t *testing.T) {
+	addrs, err := resolveBindAddresses("127.0.0.1,172.17.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := applyBindAddresses(embed.K3dConfig, addrs, func() (int, error) { return 40123, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`hostIP: "127.0.0.1"`,
+		`hostPort: "40123"`,
+		"- port: 127.0.0.1:80:80",
+		"- port: 127.0.0.1:8443:443",
+		"- port: 172.17.0.1:80:80",
+		"- port: 172.17.0.1:8080:80",
+		"- port: 172.17.0.1:443:443",
+		"- port: 172.17.0.1:8443:443",
+		"- port: 172.17.0.1:40123:6443\n    nodeFilters:\n      - server:0:direct",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("k3d config missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "{{BIND_") {
+		t.Errorf("unreplaced bind placeholder:\n%s", out)
+	}
+
+	single, err := applyBindAddresses(embed.K3dConfig, addrs[:1], func() (int, error) {
+		t.Fatal("single address must not pick an API port")
+		return 0, nil
+	})
+	if err != nil || strings.Contains(single, "hostPort:") {
+		t.Fatalf("single address: err=%v, hostPort pinned:\n%s", err, single)
+	}
+}
+
+func TestRewriteConflictingPorts_FallbackOnEveryBindAddress(t *testing.T) {
+	addrs, err := resolveBindAddresses("127.0.0.1,172.17.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := applyBindAddresses(embed.K3dConfig, addrs, func() (int, error) { return 40123, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := map[int]bool{80: true, 8080: true}
+	out := rewriteConflictingPorts(cfg, ui.New(false),
+		func(p int) bool { return !busy[p] },
+		func() (int, error) { return 40999, nil },
+		map[int]bool{})
+	for _, want := range []string{
+		"- port: 127.0.0.1:40999:80",
+		"- port: 172.17.0.1:40999:80",
+		"- port: 172.17.0.1:443:443",
+		"- port: 172.17.0.1:40123:6443\n    nodeFilters:\n      - server:0:direct",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q after fallback:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, ":8080:80") {
+		t.Errorf("busy 8080 mapping kept:\n%s", out)
+	}
+}
+
+func TestK3dBackendInit_CustomAndInvalidBindAddress(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := &config.Config{
+		ConfigDir: tmpDir,
+		DataDir:   filepath.Join(tmpDir, "data"),
+	}
+	u := ui.New(false)
+
+	bad := &K3dBackend{BindAddress: "not-an-ip"}
+	if err := bad.Init(cfg, u, "test-stack", true); err == nil {
+		t.Fatal("expected error for non-IP bind address")
+	}
+
+	custom := &K3dBackend{BindAddress: "172.17.0.1"}
+	if err := custom.Init(cfg, u, "test-stack", true); err != nil {
+		t.Fatalf("Init with 172.17.0.1: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(tmpDir, k3dConfigFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `hostIP: "172.17.0.1"`) {
+		t.Fatalf("expected custom hostIP in k3d.yaml:\n%s", string(data))
 	}
 }
 

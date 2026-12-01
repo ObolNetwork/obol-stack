@@ -3,10 +3,13 @@ package serviceoffercontroller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -197,8 +200,51 @@ func (c *Controller) reconcileDeletingPurchase(ctx context.Context, pr *monetize
 
 // ── Stage 1: Probe ──────────────────────────────────────────────────────────
 
+func validatePurchaseProbeEndpoint(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid endpoint URL: %w", err)
+	}
+	if u.Scheme != httpSchemeName && u.Scheme != "https" {
+		return errors.New("endpoint scheme must be http or https")
+	}
+	if u.User != nil {
+		return errors.New("endpoint must not include userinfo credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return errors.New("endpoint missing hostname")
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addr = addr.Unmap()
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+			return fmt.Errorf("endpoint IP %s is not allowed", addr)
+		}
+	}
+	// Block internal cluster services except Traefik and x402-verifier (which
+	// serve legitimate in-cluster ServiceOffer routes in smoke/self-buy flows).
+	if strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local") {
+		if !strings.HasPrefix(host, "traefik.traefik.") && !strings.HasPrefix(host, "x402-verifier.x402.") {
+			return fmt.Errorf("cluster-internal service %q cannot be probed as a PurchaseRequest seller", host)
+		}
+	}
+	if host == "kubernetes" || strings.HasPrefix(host, "kubernetes.default") || strings.Contains(host, "remote-signer") || strings.Contains(host, "x402-buyer") {
+		return fmt.Errorf("protected endpoint host %q is forbidden", host)
+	}
+	return nil
+}
+
 func (c *Controller) reconcilePurchaseProbe(ctx context.Context, status *monetizeapi.PurchaseRequestStatus, pr *monetizeapi.PurchaseRequest) error {
-	client := &http.Client{Timeout: 15 * time.Second}
+	if err := validatePurchaseProbeEndpoint(pr.Spec.Endpoint); err != nil {
+		setPurchaseCondition(&status.Conditions, "Probed", "False", "ForbiddenEndpoint", err.Error())
+		return err
+	}
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	body := `{"model":"probe","messages":[{"role":"user","content":"probe"}],"max_tokens":1}`
 	req, err := http.NewRequestWithContext(ctx, "POST", pr.Spec.Endpoint, strings.NewReader(body))
@@ -214,7 +260,7 @@ func (c *Controller) reconcilePurchaseProbe(ctx context.Context, status *monetiz
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	if resp.StatusCode != http.StatusPaymentRequired {
 		setPurchaseCondition(&status.Conditions, "Probed", "False", "NotPaymentGated",
