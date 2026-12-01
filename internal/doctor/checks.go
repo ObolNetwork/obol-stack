@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/ObolNetwork/obol-stack/internal/tunnel"
 	"github.com/ObolNetwork/obol-stack/internal/update"
 	"github.com/ObolNetwork/obol-stack/internal/version"
+	"gopkg.in/yaml.v3"
 )
 
 // ClusterCheckID runs first; checks with NeedsCluster wait on its result.
@@ -46,6 +48,7 @@ func Checks(r Repairs) []Check {
 		{ID: "models", Group: GroupServices, Title: "Models", NeedsCluster: true, Run: checkModels},
 		{ID: "litellm-drift", Group: GroupServices, Title: "LiteLLM router", NeedsCluster: true, Run: checkRouterDrift},
 		{ID: "ollama", Group: GroupServices, Title: "Ollama", Run: checkOllama},
+		{ID: "llm-memory", Group: GroupServices, Title: "Local LLM memory", Run: checkLLMMemoryFit},
 		{ID: "eth-restarts", Group: GroupServices, Title: "Ethereum nodes", NeedsCluster: true, Run: checkEthereumRestarts},
 		{ID: "ca-bundle", Group: GroupServices, Title: "x402 CA bundle", NeedsCluster: true, Run: checkCABundle, Repair: r.PopulateCABundle},
 		{ID: "tunnel", Group: GroupTunnel, Title: "Cloudflare tunnel", NeedsCluster: true, Run: checkTunnel},
@@ -572,7 +575,7 @@ func checkRouterDrift(ctx context.Context, e *Env) Result {
 }
 
 func checkOllama(ctx context.Context, e *Env) Result {
-	ms, err := model.ListOllamaModels()
+	ms, err := ollamaListModelsFn()
 	if err != nil {
 		return info("not running (only needed for local models)")
 	}
@@ -587,10 +590,21 @@ func checkOllama(ctx context.Context, e *Env) Result {
 
 // Swappable for tests.
 var (
-	ollamaGOOS      = runtime.GOOS
-	ollamaDocker0IP = func() (string, error) { return defaults.BridgeInterfaceIP("docker0") }
-	ollamaHostHasIP = hostHasIP
-	ollamaGetenv    = os.Getenv
+	ollamaGOOS          = runtime.GOOS
+	ollamaDocker0IP     = func() (string, error) { return defaults.BridgeInterfaceIP("docker0") }
+	ollamaHostHasIP     = hostHasIP
+	ollamaGetenv        = os.Getenv
+	ollamaListModelsFn  = model.ListOllamaModels
+	ollamaDiscreteGPUFn = func(ctx context.Context, e *Env) bool {
+		if ollamaGOOS != "linux" {
+			return false
+		}
+		if _, err := os.Stat("/dev/kfd"); err == nil {
+			return true
+		}
+		_, err := e.Run(ctx, "nvidia-smi", "-L")
+		return err == nil
+	}
 )
 
 // hostHasIP reports whether ip is assigned to one of this host's interfaces.
@@ -703,6 +717,186 @@ func ollamaBridgeIP(ctx context.Context, e *Env) string {
 
 	return "172.17.0.1"
 }
+
+// llmModelChoice is the local model checkLLMMemoryFit sizes against.
+type llmModelChoice struct {
+	model.OllamaModel
+
+	why string // "default model", "first local model" or "largest pulled model"
+}
+
+// pickLocalModel chooses the model that will actually be loaded: the first
+// local Ollama entry in LiteLLM's model_list (its head is the agents'
+// default) when the cluster is up, else the largest pulled model.
+var pickLocalModel = func(ctx context.Context, e *Env, pulled []model.OllamaModel) llmModelChoice {
+	bySize := map[string]model.OllamaModel{}
+	var largest model.OllamaModel
+	for _, m := range pulled {
+		if model.IsCredentialRequiringOllamaModel(m.Name) || m.Size <= 0 {
+			continue
+		}
+		bySize[m.Name] = m
+		if m.Size > largest.Size {
+			largest = m
+		}
+	}
+	if e.ClusterUp() {
+		if raw, err := e.Kubectl(ctx, "get", "configmap", "litellm-config", "-n", "llm", "-o", "jsonpath={.data.config\\.yaml}"); err == nil {
+			var cfg model.LiteLLMConfig
+			if yaml.Unmarshal(raw, &cfg) == nil {
+				for i, entry := range cfg.ModelList {
+					name, ok := model.IsLocalOllamaEntry(entry)
+					if !ok {
+						continue
+					}
+					if m, pulled := bySize[name]; pulled {
+						why := "first local model"
+						if i == 0 {
+							why = "default model"
+						}
+						return llmModelChoice{m, why}
+					}
+				}
+			}
+		}
+	}
+	return llmModelChoice{largest, "largest pulled model"}
+}
+
+// Swappable for tests.
+var (
+	hostRAMDarwinFn = func(ctx context.Context, e *Env) (int64, error) {
+		out, err := e.Run(ctx, "sysctl", "-n", "hw.memsize")
+		if err != nil {
+			return 0, err
+		}
+		return strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	}
+	containerMemUsageFn = func(ctx context.Context, e *Env, name string) (int64, bool) {
+		out, err := e.Run(ctx, "docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name)
+		if err != nil {
+			return 0, false
+		}
+		used, _, _ := strings.Cut(string(out), "/")
+		return parseDockerBytes(used)
+	}
+)
+
+// parseDockerBytes parses docker's human sizes ("5.2GiB", "812MiB", "1.1GB").
+func parseDockerBytes(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	units := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"KiB", 1 << 10},
+		{"MiB", 1 << 20},
+		{"GiB", 1 << 30},
+		{"TiB", 1 << 40},
+		{"kB", 1e3},
+		{"KB", 1e3},
+		{"MB", 1e6},
+		{"GB", 1e9},
+		{"TB", 1e12},
+		{"B", 1},
+	}
+	for _, u := range units {
+		if num, ok := strings.CutSuffix(s, u.suffix); ok {
+			f, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
+			if err != nil || f < 0 {
+				return 0, false
+			}
+			return int64(f * u.mult), true
+		}
+	}
+	return 0, false
+}
+
+// checkLLMMemoryFit warns when the local Ollama model and the cluster can't
+// both fit in RAM: on Linux without a discrete GPU, the k3d node's cap leaves
+// too little host memory; on macOS, Docker Desktop's VM does (Ollama runs
+// outside it, so the k3d cap inside the VM is not the lever there).
+func checkLLMMemoryFit(ctx context.Context, e *Env) Result {
+	if e.Cfg == nil || defaults.DetectedBackendName(e.Cfg) != "k3d" {
+		return skip("applies to k3d + host Ollama")
+	}
+	if ollamaDiscreteGPUFn(ctx, e) {
+		return skip("discrete GPU detected")
+	}
+	pulled, err := ollamaListModelsFn()
+	if err != nil {
+		return skip("Ollama not running")
+	}
+	choice := pickLocalModel(ctx, e, pulled)
+	if choice.Size <= 0 {
+		return skip("no local Ollama models pulled")
+	}
+	stackID := defaults.StackID(e.Cfg)
+	if stackID == "" {
+		return skip("stack not initialized")
+	}
+	infoOut, err := e.Run(ctx, "docker", "info", "--format", "{{json .}}")
+	if err != nil {
+		return skip("Docker unreachable")
+	}
+	var d dockerInfo
+	if err := json.Unmarshal(infoOut, &d); err != nil || d.MemTotal <= 0 {
+		return skip("Docker memory info unavailable")
+	}
+
+	need := model.HostLLMReserve(choice.Size)
+	what := fmt.Sprintf("%s %s (~%.1f GiB weights, ~%.1f GiB with KV cache and OS)",
+		choice.why, choice.Name, gibf(choice.Size), gibf(need))
+
+	if ollamaGOOS == "darwin" {
+		hostRAM, err := hostRAMDarwinFn(ctx, e)
+		if err != nil || hostRAM <= 0 {
+			return skip("host memory size unavailable")
+		}
+		outside := hostRAM - d.MemTotal
+		if need <= outside {
+			return ok(fmt.Sprintf("%s fits in the %.1f GiB outside Docker Desktop's %.1f GiB", what, gibf(outside), gibf(d.MemTotal)))
+		}
+		fix := "use a smaller local model or a remote API model"
+		if limit := hostRAM - need; limit >= 8*gib {
+			fix = fmt.Sprintf("lower Docker Desktop's memory limit to %d GiB or less (Settings → Resources), or %s", limit/gib, fix)
+		}
+		return warn(fmt.Sprintf("%s needs more than the %.1f GiB Docker Desktop leaves on this %.1f GiB Mac", what, gibf(outside), gibf(hostRAM)), fix)
+	}
+
+	serverName := "k3d-obol-stack-" + stackID + "-server-0"
+	capOut, err := e.Run(ctx, "docker", "inspect", "-f", "{{.HostConfig.Memory}}", serverName)
+	if err != nil {
+		return skip("k3d node container not running")
+	}
+	k3dCap, err := strconv.ParseInt(strings.TrimSpace(string(capOut)), 10, 64)
+	if err != nil || k3dCap <= 0 {
+		return info(fmt.Sprintf("%s; k3d node uncapped on a %.1f GiB host", what, gibf(d.MemTotal)))
+	}
+	hostLeft := d.MemTotal - k3dCap
+	if need <= hostLeft {
+		return ok(fmt.Sprintf("%s fits in the %.1f GiB left above k3d's %.1f GiB cap", what, gibf(hostLeft), gibf(k3dCap)))
+	}
+
+	msg := fmt.Sprintf("%s needs more than the %.1f GiB left above k3d's %.1f GiB cap (%.1f GiB total)",
+		what, gibf(hostLeft), gibf(k3dCap), gibf(d.MemTotal))
+	// Only suggest a lower cap the running cluster can live with: above
+	// what it uses now plus 1 GiB, and at least 4 GiB.
+	suggested := d.MemTotal - need
+	floor := int64(4 * gib)
+	if used, known := containerMemUsageFn(ctx, e, serverName); known {
+		floor = max(floor, used+gib)
+	} else {
+		floor = max(floor, k3dCap/2)
+	}
+	if suggested < floor {
+		return warn(msg, fmt.Sprintf("the cluster needs about %.1f GiB, so lowering its cap would starve it: use a smaller local model or a remote API model", gibf(floor)))
+	}
+	g := suggested / gib
+	return warn(msg, fmt.Sprintf("lower the k3d cap: docker update --memory %dg --memory-swap %dg %s  (or use a smaller local model / a remote API model)", g, g, serverName))
+}
+
+func gibf(b int64) float64 { return float64(b) / gib }
 
 func checkCABundle(ctx context.Context, e *Env) Result {
 	out, err := e.Kubectl(ctx, "get", "configmap", "ca-certificates", "-n", "x402", "-o", `jsonpath={.data.ca-certificates\.crt}`)
