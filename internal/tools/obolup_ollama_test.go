@@ -212,6 +212,8 @@ func TestObolupOllamaUnit(t *testing.T) {
 		"ExecStart=/usr/local/bin/ollama serve",
 		"User=ollama",
 		`Environment="OLLAMA_HOST=172.17.0.1:11434"`,
+		`Environment="OLLAMA_FLASH_ATTENTION=1"`,
+		`Environment="OLLAMA_KV_CACHE_TYPE=q8_0"`,
 		"After=network-online.target docker.service",
 		"StartLimitIntervalSec=0",
 		"Restart=always",
@@ -263,7 +265,7 @@ func TestObolupOllamaUnit(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"OLLAMA_HOST", "SupplementaryGroups"} {
+	for _, bad := range []string{"OLLAMA_HOST=", "SupplementaryGroups", "OLLAMA_NUM_PARALLEL", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_KEEP_ALIVE"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("unit must not contain %q without a value:\n%s", bad, out)
 		}

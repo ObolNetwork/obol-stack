@@ -2042,3 +2042,29 @@ func FormatBytes(b int64) string {
 		return fmt.Sprintf("%d B", b)
 	}
 }
+
+// Host memory a local model needs besides the k3d node: its weights plus OS
+// headroom and a KV-cache allowance (q8_0 at 64K context on a mid-size model).
+// One rule for every caller that sizes the node against a local model.
+const (
+	hostLLMOSHeadroom = 4 << 30
+	hostLLMKVCache    = 2 << 30
+)
+
+// HostLLMReserve returns the host RAM to leave outside the k3d node for a
+// local model of weightBytes.
+func HostLLMReserve(weightBytes int64) int64 {
+	return weightBytes + hostLLMOSHeadroom + hostLLMKVCache
+}
+
+// IsLocalOllamaEntry reports whether a LiteLLM model_list entry is served by
+// the host's Ollama, returning the Ollama model name.
+func IsLocalOllamaEntry(e ModelEntry) (string, bool) {
+	m := e.LiteLLMParams.Model
+	for _, prefix := range []string{"ollama_chat/", ProviderOllama + "/"} {
+		if name, ok := strings.CutPrefix(m, prefix); ok && name != "" && !strings.Contains(name, "*") {
+			return name, !isCredentialRequiringOllamaModel(name)
+		}
+	}
+	return "", false
+}
