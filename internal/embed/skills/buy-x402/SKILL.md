@@ -511,11 +511,12 @@ python3 ${OBOL_SKILLS_DIR:-/data/.hermes/obol-skills}/buy-x402/scripts/buy.py bu
 
 ### Step 4: Use the purchased model
 
-After buying, the model is available through LiteLLM as `paid/<model-name>`:
+After buying, the model is available through LiteLLM as `paid/<model-name>`. Call it with your own LiteLLM key (`model.api_key` in your Hermes config):
 
 ```bash
+LITELLM_KEY=$(python3 -c 'import yaml; print(yaml.safe_load(open("/data/.hermes/config.yaml"))["model"]["api_key"])')
 curl -X POST http://litellm.llm.svc.cluster.local:4000/v1/chat/completions \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H "Authorization: Bearer $LITELLM_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "paid/<model-name>", "messages": [{"role": "user", "content": "hello"}]}'
 ```

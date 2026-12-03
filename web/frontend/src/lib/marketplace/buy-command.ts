@@ -120,6 +120,8 @@ export function kubectlBuyCommand(
  * Build the LiteLLM-side curl example. The route LiteLLM publishes after
  * a successful buy is `paid/<remote-model>`, so this snippet is the
  * "validate it worked" round-trip the drawer surfaces alongside the buy.
+ * It runs in the buying agent's pod and authenticates with that agent's own
+ * LiteLLM key (model.api_key in its Hermes config), never the master key.
  */
 export function litellmCurlExample(
   item: Pick<ServiceListItem, 'modelOrRuntime'> & { remoteModel?: string }
@@ -135,7 +137,9 @@ export function litellmCurlExample(
     2
   );
   return [
+    `LITELLM_KEY=$(python3 -c 'import yaml; print(yaml.safe_load(open("/data/.hermes/config.yaml"))["model"]["api_key"])')`,
     'curl -sS http://litellm.llm.svc.cluster.local:4000/v1/chat/completions \\',
+    '    -H "Authorization: Bearer $LITELLM_KEY" \\',
     "    -H 'content-type: application/json' \\",
     `    -d '${body.replace(/\n/g, ' ')}'`,
   ].join('\n');

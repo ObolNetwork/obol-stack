@@ -125,4 +125,13 @@ describe('litellmCurlExample', () => {
     assert.match(cmd, /content-type: application\/json/);
     assert.match(cmd, /\/v1\/chat\/completions/);
   });
+
+  it("uses the agent's own LiteLLM key, never the master key", () => {
+    const cmd = litellmCurlExample(baseItem);
+    // A plain string, not a regex: gitleaks allowlists `Authorization: Bearer $VAR`
+    // (a shell variable), but not the regex-escaped `\$` form.
+    assert.ok(cmd.includes('Authorization: Bearer $LITELLM_KEY'), cmd);
+    assert.match(cmd, /\/data\/\.hermes\/config\.yaml/);
+    assert.doesNotMatch(cmd, /MASTER/);
+  });
 });
