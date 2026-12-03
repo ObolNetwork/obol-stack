@@ -55,8 +55,12 @@ litellm_settings:
 		t.Fatalf("no patch written: %v", err)
 	}
 
-	for _, want := range []string{"require_auth_for_metrics_endpoint: false", "- prometheus", "qwen3:8b", "--field-manager=helm",
-		"custom_auth: obol_auth.user_api_key_auth", "custom_auth_run_common_checks: true", "master_key: os.environ/LITELLM_MASTER_KEY"} {
+	wants := []string{
+		"require_auth_for_metrics_endpoint: false", "- prometheus", "qwen3:8b", "--field-manager=helm",
+		"custom_auth: obol_auth.user_api_key_auth", "custom_auth_run_common_checks: true",
+		"master_key: os.environ/LITELLM_MASTER_KEY",
+	}
+	for _, want := range wants {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("patch missing %q:\n%s", want, data)
 		}

@@ -60,22 +60,22 @@ var liteLLMMetricGroups = []liteLLMMetricGroup{
 		labels: []string{"model", "requested_model", "model_id"},
 	},
 	{
-		group: "obol-tokens",
+		group:     "obol-tokens",
+		perCaller: true,
 		metrics: []string{
 			"litellm_input_tokens_metric",
 			"litellm_output_tokens_metric",
 		},
-		labels:    []string{"model", "requested_model", "model_id"},
-		perCaller: true,
+		labels: []string{"model", "requested_model", "model_id"},
 	},
 	{
-		group: "obol-deployment-requests",
+		group:     "obol-deployment-requests",
+		perCaller: true,
 		metrics: []string{
 			"litellm_deployment_total_requests",
 			"litellm_deployment_success_responses",
 		},
-		labels:    []string{"requested_model", "litellm_model_name", "model_id", "api_base", "api_provider"},
-		perCaller: true,
+		labels: []string{"requested_model", "litellm_model_name", "model_id", "api_base", "api_provider"},
 	},
 	{
 		group:   "obol-deployment-failures",

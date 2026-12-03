@@ -399,3 +399,53 @@ func TestInfrastructureStampTracksMasterKey(t *testing.T) {
 		t.Fatal("setting the same key reported a change")
 	}
 }
+
+func TestRotateLegacyLiteLLMMasterKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record string // "" = no key file (pre-v0.19 stack upgraded in place)
+	}{
+		{name: "no key file", record: ""},
+		{name: "adopted legacy key", record: "sk-obol-happy-fox"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir()}
+			if tc.record != "" {
+				if _, err := SetLiteLLMMasterKey(cfg, tc.record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := infrastructureStamp(cfg, "k3d", "happy-fox")
+
+			rotated, err := RotateLegacyLiteLLMMasterKey(cfg, "happy-fox")
+			if err != nil || !rotated {
+				t.Fatalf("rotated = %v, %v; want a rotation", rotated, err)
+			}
+			key := LiteLLMMasterKey(cfg, "happy-fox")
+			if key == "sk-obol-happy-fox" || len(key) != len("sk-obol-")+64 {
+				t.Fatalf("key after rotation = %q, want a random 256-bit key", key)
+			}
+			info, err := os.Stat(filepath.Join(cfg.ConfigDir, litellmMasterKeyFile))
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("key file: %v, %v; want 0600", info, err)
+			}
+			if after, _ := infrastructureStamp(cfg, "k3d", "happy-fox"); after == before {
+				t.Fatal("stamp unchanged: litellm-secrets would keep the legacy key")
+			}
+
+			again, err := RotateLegacyLiteLLMMasterKey(cfg, "happy-fox")
+			if err != nil || again || LiteLLMMasterKey(cfg, "happy-fox") != key {
+				t.Fatalf("second call rotated again (%v, %v)", again, err)
+			}
+		})
+	}
+
+	random := &config.Config{ConfigDir: t.TempDir()}
+	key, err := EnsureLiteLLMMasterKey(random)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated, err := RotateLegacyLiteLLMMasterKey(random, "happy-fox"); err != nil || rotated || LiteLLMMasterKey(random, "happy-fox") != key {
+		t.Fatalf("random key rotated (%v, %v)", rotated, err)
+	}
+}

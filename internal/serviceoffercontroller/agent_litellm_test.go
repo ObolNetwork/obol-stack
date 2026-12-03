@@ -16,15 +16,15 @@ import (
 
 func litellmTestAgent() *monetizeapi.Agent {
 	return &monetizeapi.Agent{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "obol.org/v1alpha1", Kind: "Agent"},
-		ObjectMeta: metav1.ObjectMeta{Name: "quant", Namespace: "agent-quant", Generation: 1},
+		TypeMeta:   metav1.TypeMeta{APIVersion: "obol.org/v1alpha1", Kind: "Agent"},           //nolint:modernize // explicit for readability
+		ObjectMeta: metav1.ObjectMeta{Name: "quant", Namespace: "agent-quant", Generation: 1}, //nolint:modernize // explicit for readability
 		Spec:       monetizeapi.AgentSpec{Runtime: "hermes", Model: "qwen3.5:9b"},
 	}
 }
 
 func reconcileTwice(t *testing.T, c *Controller, key string) {
 	t.Helper()
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := c.reconcileAgent(context.Background(), key); err != nil {
 			t.Fatalf("reconcileAgent pass %d: %v", i, err)
 		}

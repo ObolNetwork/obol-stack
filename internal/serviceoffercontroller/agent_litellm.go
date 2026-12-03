@@ -9,9 +9,11 @@ import (
 	"fmt"
 
 	"github.com/ObolNetwork/obol-stack/internal/monetizeapi"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -107,20 +109,20 @@ func (c *Controller) ensureLiteLLMClientToken(ctx context.Context, agent *moneti
 		return "", err
 	}
 
-	secret := &unstructured.Unstructured{}
-	secret.SetUnstructuredContent(map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]any{
-			"name":      litellmClientSecret,
-			"namespace": agent.Namespace,
-			"labels":    asAnyMap(agentLabels(agent.Name)),
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&corev1.Secret{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, //nolint:goconst,modernize // Kubernetes kind; explicit embedded field
+		ObjectMeta: metav1.ObjectMeta{ //nolint:modernize // explicit embedded field
+			Name:      litellmClientSecret,
+			Namespace: agent.Namespace,
+			Labels:    agentLabels(agent.Name),
 		},
-		"type": "Opaque",
-		"data": map[string]any{
-			litellmClientTokenKey: base64.StdEncoding.EncodeToString([]byte(token)),
-		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{litellmClientTokenKey: []byte(token)},
 	})
+	if err != nil {
+		return "", err
+	}
+	secret := &unstructured.Unstructured{Object: obj}
 	if _, err := secrets.Create(ctx, secret, metav1.CreateOptions{FieldManager: controllerFieldManager}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return "", err
@@ -165,7 +167,7 @@ func (c *Controller) setLiteLLMClientEntry(ctx context.Context, key string, entr
 	if entry != nil {
 		value = *entry
 	}
-	patch, err := json.Marshal(map[string]any{"data": map[string]any{key: value}})
+	patch, err := json.Marshal(map[string]any{"data": map[string]any{key: value}}) //nolint:goconst // ConfigMap field name
 	if err != nil {
 		return err
 	}

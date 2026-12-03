@@ -126,9 +126,10 @@ func setLiteLLMClientEntry(kubectlBinary, kubeconfigPath, key string, entry *str
 	if err != nil {
 		return err
 	}
-	if err := kubectl.RunSilent(kubectlBinary, kubeconfigPath,
+	err = kubectl.RunSilent(kubectlBinary, kubeconfigPath,
 		"patch", "configmap", litellmClientsConfigMap, "-n", litellmNamespace,
-		"--type=merge", "-p", string(patch), "--field-manager="+kubectl.FieldManagerObol); err != nil {
+		"--type=merge", "-p", string(patch), "--field-manager="+kubectl.FieldManagerObol)
+	if err != nil {
 		return fmt.Errorf("update llm/%s: %w", litellmClientsConfigMap, err)
 	}
 	return nil

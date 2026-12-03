@@ -306,6 +306,16 @@ func Up(cfg *config.Config, u *ui.UI, wildcardDNS, resetDefaults bool) error {
 		return fmt.Errorf("failed to write kubeconfig: %w", err)
 	}
 
+	// Stacks from before v0.19 still use the guessable sk-obol-<stackID>
+	// master key. Agents now authenticate with their own LiteLLM tokens
+	// (re-rendered later in this run), so it can be replaced; the refresh
+	// below renders the new key into litellm-secrets.
+	if rotated, err := stackdefaults.RotateLegacyLiteLLMMasterKey(cfg, stackID); err != nil {
+		u.Warnf("Could not rotate the legacy LiteLLM master key: %v", err)
+	} else if rotated {
+		u.Info("Rotating the legacy LiteLLM master key (derivable from the stack ID) to a random one")
+	}
+
 	// Hand-edits to the defaults tree survive a refresh (the new default is
 	// set aside and reported); --reset-defaults takes the shipped defaults,
 	// backing edited files up first.
