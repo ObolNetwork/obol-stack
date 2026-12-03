@@ -74,7 +74,7 @@ func TestHermesConfigDecision(t *testing.T) {
 
 func TestReconcileAgent_HermesConfig_SkipWhenHashMatches(t *testing.T) {
 	agent := testAgentForConfigHash("quant", "agent-quant")
-	litellmKey := "test-master-key"
+	litellmKey := "test-client-token"
 	configYAML := renderHermesConfig(agent, litellmKey)
 	desiredHash := fmt.Sprintf("%x", sha256.Sum256([]byte(configYAML)))
 
@@ -83,7 +83,7 @@ func TestReconcileAgent_HermesConfig_SkipWhenHashMatches(t *testing.T) {
 	// Pre-label so ownership checks (if any) see controller management.
 	seeded.SetLabels(agentLabels(agent.Name))
 
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, litellmKey), seeded)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), litellmClientSecretObject(t, agent, litellmKey), seeded)
 
 	if err := c.reconcileAgent(context.Background(), "agent-quant/quant"); err != nil {
 		t.Fatalf("reconcileAgent (finalizer): %v", err)
@@ -121,7 +121,7 @@ func TestReconcileAgent_HermesConfig_AppliesWhenAnnotationStaleOrAbsent(t *testi
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := testAgentForConfigHash("quant", "agent-quant")
-			litellmKey := "test-master-key"
+			litellmKey := "test-client-token"
 			configYAML := renderHermesConfig(agent, litellmKey)
 			desiredHash := fmt.Sprintf("%x", sha256.Sum256([]byte(configYAML)))
 
@@ -130,7 +130,7 @@ func TestReconcileAgent_HermesConfig_AppliesWhenAnnotationStaleOrAbsent(t *testi
 			seeded := hermesConfigCM(t, agent.Namespace, staleContent, tc.annotation, "7")
 			seeded.SetLabels(agentLabels(agent.Name))
 
-			c := newProvisioningTestController(t, agent, litellmSecretObject(t, litellmKey), seeded)
+			c := newProvisioningTestController(t, agent, litellmClientsObject(t), litellmClientSecretObject(t, agent, litellmKey), seeded)
 
 			if err := c.reconcileAgent(context.Background(), "agent-quant/quant"); err != nil {
 				t.Fatalf("reconcileAgent (finalizer): %v", err)
@@ -163,7 +163,7 @@ func TestReconcileAgent_HermesConfig_AppliesWhenAnnotationStaleOrAbsent(t *testi
 
 func TestReconcileAgent_HermesConfig_DriftDoesNotClobber(t *testing.T) {
 	agent := testAgentForConfigHash("quant", "agent-quant")
-	litellmKey := "test-master-key"
+	litellmKey := "test-client-token"
 	configYAML := renderHermesConfig(agent, litellmKey)
 	desiredHash := fmt.Sprintf("%x", sha256.Sum256([]byte(configYAML)))
 
@@ -172,7 +172,7 @@ func TestReconcileAgent_HermesConfig_DriftDoesNotClobber(t *testing.T) {
 	seeded := hermesConfigCM(t, agent.Namespace, handEdited, desiredHash, seedRV)
 	seeded.SetLabels(agentLabels(agent.Name))
 
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, litellmKey), seeded)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), litellmClientSecretObject(t, agent, litellmKey), seeded)
 
 	if err := c.reconcileAgent(context.Background(), "agent-quant/quant"); err != nil {
 		t.Fatalf("reconcileAgent (finalizer): %v", err)

@@ -76,7 +76,7 @@ func TestReconcileAgent_WithWallet_ReadyWaitsForSigner(t *testing.T) {
 	const ns, name = "agent-signer", "signer"
 	key := ns + "/" + name
 	agent := agentWithWallet(t, name, ns, true)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 	preserveDeploymentStatusOnUpdate(t, c)
 	ctx := context.Background()
 
@@ -131,7 +131,7 @@ func TestReconcileAgent_WithoutWallet_IgnoresSigner(t *testing.T) {
 	const ns, name = "agent-nosigner", "nosigner"
 	key := ns + "/" + name
 	agent := agentWithWallet(t, name, ns, false)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 	preserveDeploymentStatusOnUpdate(t, c)
 	ctx := context.Background()
 

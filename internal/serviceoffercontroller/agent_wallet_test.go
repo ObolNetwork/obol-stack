@@ -14,7 +14,7 @@ import (
 
 func TestEnsureAgentWallet_FreshKeystore(t *testing.T) {
 	agent := agentWithWallet(t, "quant", "agent-quant", true)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	address, err := c.ensureAgentWallet(context.Background(), agent)
 	if err != nil {
@@ -90,7 +90,7 @@ func TestEnsureAgentWallet_ReusesExistingKeystore(t *testing.T) {
 		Password:     "preseed",
 	}, "preseed-token")
 	ensureRemoteSignerSecretLabels(preSeeded, agent.Name)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"), preSeeded)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), preSeeded)
 
 	address, err := c.ensureAgentWallet(context.Background(), agent)
 	if err != nil {
@@ -139,7 +139,7 @@ func TestEnsureAgentWallet_RejectsExistingSecretWithoutAddressAnnotation(t *test
 	}, "preseed-token")
 	orphaned.SetAnnotations(nil)
 	wantData := remoteSignerSecretData(t, orphaned)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"), orphaned)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), orphaned)
 
 	_, err := c.ensureAgentWallet(context.Background(), agent)
 	if err == nil {
@@ -162,7 +162,7 @@ func TestEnsureAgentWallet_RejectsExistingSecretWithoutAddressAnnotation(t *test
 
 func TestEnsureAgentWallet_NoOpWhenWalletDisabled(t *testing.T) {
 	agent := agentWithWallet(t, "no-wallet", "agent-no-wallet", false)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	address, err := c.ensureAgentWallet(context.Background(), agent)
 	if err != nil {
@@ -181,7 +181,7 @@ func TestReconcileAgent_WithWallet_PopulatesAddressAndReady(t *testing.T) {
 	agent := agentWithWallet(t, "quant-wallet", "agent-quant-wallet", true)
 	agent.Spec.Model = "qwen3.5:9b"
 
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	// First reconcile lands the finalizer; second reconcile provisions
 	// Hermes + remote-signer and populates status.walletAddress. The
@@ -212,7 +212,7 @@ func TestReconcileAgent_WithExistingWallet_DoesNotRotateKeyMaterial(t *testing.T
 	}, "preseed-token")
 	ensureRemoteSignerSecretLabels(preSeeded, agent.Name)
 	wantData := remoteSignerSecretData(t, preSeeded)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"), preSeeded)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), preSeeded)
 
 	if err := c.reconcileAgent(context.Background(), "agent-quant-wallet/quant-wallet"); err != nil {
 		t.Fatalf("reconcileAgent (finalizer): %v", err)
