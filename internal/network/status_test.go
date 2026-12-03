@@ -290,6 +290,12 @@ func fakeERPC(t *testing.T) *httptest.Server {
 			t.Errorf("probe must bypass the eRPC cache")
 		}
 
+		// eRPC 0.5+ answers eth_blockNumber from its served tip (no
+		// upstream headers) unless enforce-highest-block is off.
+		if r.Header.Get("X-Erpc-Enforce-Highest-Block") != "false" {
+			t.Errorf("probe must turn off enforce-highest-block so eRPC forwards it")
+		}
+
 		body, _ := io.ReadAll(r.Body)
 		if !strings.Contains(string(body), "eth_blockNumber") {
 			t.Errorf("body = %s", body)

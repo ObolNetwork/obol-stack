@@ -124,11 +124,12 @@ func patchERPCUpstream(cfg *config.Config, upstreamID, endpoint string, chainID 
 
 	if add {
 		// Add the new upstream at the front of the array. Position is NOT
-		// priority on eRPC 0.3.x: because the template's mainnet/base
+		// priority on eRPC 0.3+: because the template's mainnet/base
 		// policies use the legacy evalFunction key, eRPC's legacy
 		// translator gives every network without an explicit evalFunc
 		// sortByScore(PREFER_FASTEST) + stickyPrimary(hysteresis 0.10,
-		// 30s) (common/legacy/translate.go, eval_synthesis.go at 0.3.0).
+		// 30s) (common/legacy/translate.go, eval_synthesis.go; unchanged
+		// from 0.3.0 through 0.5.0).
 		// The local node wins only while it scores best, and after a
 		// restart a remote primary can stay sticky. Fallback to remote
 		// works either way.

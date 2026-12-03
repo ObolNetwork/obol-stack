@@ -419,6 +419,11 @@ func probeERPCServing(ctx context.Context, client *http.Client, base, project st
 	req.Header.Set("Content-Type", "application/json")
 	// Ask for a live answer: a cached one doesn't say who serves now.
 	req.Header.Set("X-Erpc-Skip-Cache-Read", "true")
+	// eRPC 0.5+ answers eth_blockNumber from the network's served tip
+	// without dispatching while enforce-highest-block is on (the default),
+	// so the reply names no upstream. Turning the directive off for this
+	// one request makes eRPC forward it through the selection policy.
+	req.Header.Set("X-Erpc-Enforce-Highest-Block", "false")
 
 	resp, err := client.Do(req)
 	if err != nil {
