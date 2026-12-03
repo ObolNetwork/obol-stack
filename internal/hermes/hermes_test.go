@@ -706,7 +706,7 @@ func mkdirInstance(t *testing.T, cfg *config.Config, id string) {
 	}
 }
 
-func TestGenerateConfig_IncludesPayAgentAllowlist(t *testing.T) {
+func TestGenerateConfig_PayAgentTerminalNoTirithAllowlist(t *testing.T) {
 	raw, err := generateConfig(testConfig(t), "claude-sonnet-4-6")
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
@@ -715,12 +715,9 @@ func TestGenerateConfig_IncludesPayAgentAllowlist(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("yaml.Unmarshal: %v", err)
 	}
-	allowlist, ok := cfg["command_allowlist"].([]any)
-	if !ok || len(allowlist) == 0 {
-		t.Fatalf("command_allowlist = %#v, want non-empty list", cfg["command_allowlist"])
-	}
-	if allowlist[0] != "tirith:lookalike_tld" {
-		t.Fatalf("command_allowlist[0] = %v, want tirith:lookalike_tld", allowlist[0])
+	// Hermes v0.22.0 removed the tirith scanner; its allowlist rule is dead.
+	if v, ok := cfg["command_allowlist"]; ok {
+		t.Fatalf("command_allowlist = %#v, want unset (tirith is gone upstream)", v)
 	}
 	term, ok := cfg["terminal"].(map[string]any)
 	if !ok {
@@ -738,7 +735,7 @@ func TestMergePreservedHermesConfigKeys_UnionsAllowlist(t *testing.T) {
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatalf("mkdir home: %v", err)
 	}
-	existing := []byte("command_allowlist:\n  - custom:rule\n")
+	existing := []byte("command_allowlist:\n  - tirith:lookalike_tld\n  - custom:rule\n")
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), existing, 0o600); err != nil {
 		t.Fatalf("write existing config: %v", err)
 	}
@@ -755,7 +752,8 @@ func TestMergePreservedHermesConfigKeys_UnionsAllowlist(t *testing.T) {
 		t.Fatalf("yaml.Unmarshal merged: %v", err)
 	}
 	got := stringSliceFromConfig(out["command_allowlist"])
-	want := []string{"tirith:lookalike_tld", "custom:rule"}
+	// Operator rules survive; the retired obol-rendered tirith rule does not.
+	want := []string{"custom:rule"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("command_allowlist = %#v, want %#v", got, want)
 	}
@@ -858,6 +856,45 @@ func TestGenerateValues_MemoryLimits(t *testing.T) {
 
 	if checked < 3 {
 		t.Errorf("checked %d containers, want init + hermes + dashboard", checked)
+	}
+}
+
+// v0.2x Hermes images no longer bake HERMES_DISABLE_LAZY_INSTALLS=1 and
+// default security.allow_lazy_installs to true: without the env, every boot
+// would fetch catalog "default" plugins and their deps into the PVC.
+func TestGenerateValues_DisablesLazyInstalls(t *testing.T) {
+	values := generateValues("hermes-obol-agent", "h.obol.stack", "d.obol.stack", "", "tok", "m",
+		[]byte("model:\n  default: m\n"))
+
+	var doc struct {
+		Resources []map[string]any `yaml:"resources"`
+	}
+	if err := yaml.Unmarshal([]byte(values), &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	for _, r := range doc.Resources {
+		if r["kind"] != "Deployment" {
+			continue
+		}
+		pod := r["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+		for _, c := range pod["containers"].([]any) {
+			cm := c.(map[string]any)
+			name, _ := cm["name"].(string)
+			env, _ := cm["env"].([]any)
+			for _, e := range env {
+				em := e.(map[string]any)
+				if em["name"] == "HERMES_DISABLE_LAZY_INSTALLS" && em["value"] == "1" {
+					seen[name] = true
+				}
+			}
+		}
+	}
+	for _, name := range []string{"hermes", "hermes-dashboard"} {
+		if !seen[name] {
+			t.Errorf("container %s: missing HERMES_DISABLE_LAZY_INSTALLS=1", name)
+		}
 	}
 }
 

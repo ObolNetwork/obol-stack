@@ -90,7 +90,7 @@
     },
     {
       "customType": "regex",
-      "description": "Track the Hermes agent Docker image tag pinned in Go constants. Both the master agent (internal/hermes/hermes.go) and CRD sub-agents (internal/serviceoffercontroller/agent_render.go) read from a `nousresearch/hermes-agent:vYYYY.M.P` const that lacks a clean version-only field, so this regex captures the version suffix after the last colon as `currentValue`. The annotation form mirrors the Go-constant Helm chart manager above.",
+      "description": "Track the Hermes agent Docker image tag pinned in Go constants. Both the master agent (internal/hermes/hermes.go) and CRD sub-agents (internal/serviceoffercontroller/agent_render.go) read from a `nousresearch/hermes-agent:vX.Y.Z` const that lacks a clean version-only field, so this regex captures the version suffix after the last colon as `currentValue`. The annotation form mirrors the Go-constant Helm chart manager above.",
       "matchStrings": [
         "//\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\s*\\n\\s*\\w+\\s*=\\s*\"[^\"]*:(?<currentValue>[^\"]+)\""
       ],
