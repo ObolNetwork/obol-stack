@@ -28,7 +28,7 @@
 #   url      {version} expands to the pinned version.
 tools:
   - name: kubectl
-    version: "1.37.2"
+    version: "1.37.3"
     obolupVar: KUBECTL_VERSION
     required: true
     compat: skew1
@@ -38,16 +38,16 @@ tools:
     assets:
       linux/amd64:
         url: https://dl.k8s.io/release/v{version}/bin/linux/amd64/kubectl
-        sha256: c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4
+        sha256: 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
       linux/arm64:
         url: https://dl.k8s.io/release/v{version}/bin/linux/arm64/kubectl
-        sha256: fcc16f63186659d9722014b7e02d5fdd2d4e669cb8c0ab66365d7d3b8ba03509
+        sha256: da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f
       darwin/amd64:
         url: https://dl.k8s.io/release/v{version}/bin/darwin/amd64/kubectl
-        sha256: 88379aff5c8111de6be0a394adffba2819e44cde269f3ab23cef76de1a48eaa8
+        sha256: 82db1bc2b466e9f46ed36d609d8c10523a425664e6e648a666df252b9502fe9e
       darwin/arm64:
         url: https://dl.k8s.io/release/v{version}/bin/darwin/arm64/kubectl
-        sha256: 55701af0d51815ee335f240e48acf0959c3c23017ed3fa816e880c4a92bae581
+        sha256: 7ac1234e7731e902e5ab2153e2ed29bbe7abddd7b0be5ffd94afb7df47da8f27
 
   - name: helm
     version: "4.3.2"
@@ -97,7 +97,7 @@ tools:
         sha256: fe106541d5d0a3f18debcd4d432a16f8c0ce3e6ddc06f8fbb6f696a122313e00
 
   - name: helmfile
-    version: "1.8.4"
+    version: "1.8.5"
     obolupVar: HELMFILE_VERSION
     required: true
     compat: minor
@@ -107,19 +107,19 @@ tools:
       linux/amd64:
         url: https://github.com/helmfile/helmfile/releases/download/v{version}/helmfile_{version}_linux_amd64.tar.gz
         member: helmfile
-        sha256: 1f19ced8adb0cdf2350e94ca598cf64e390d8c21d0d9b4bdc1c9f246d4591c9d
+        sha256: e10344a4e6121689265c8fbe8ce96977b4722a9f953db862014a08b99938c333
       linux/arm64:
         url: https://github.com/helmfile/helmfile/releases/download/v{version}/helmfile_{version}_linux_arm64.tar.gz
         member: helmfile
-        sha256: 96f898a9faf236e06c5e65bf39a7f4ca727f5e911be1b28e2c2f80adabc132ed
+        sha256: 023b28a0630b60b392407f107b336502d11fec7e901dc631cfff7d2cc86a80c2
       darwin/amd64:
         url: https://github.com/helmfile/helmfile/releases/download/v{version}/helmfile_{version}_darwin_amd64.tar.gz
         member: helmfile
-        sha256: 859ab46d4608ebc1005c5f7c3c07d35562330340795b40750dbb316aae608390
+        sha256: 4a3919de8d4401a0e3ab751a4f15806c0b72561c1045eebe0c9ad91d90f90021
       darwin/arm64:
         url: https://github.com/helmfile/helmfile/releases/download/v{version}/helmfile_{version}_darwin_arm64.tar.gz
         member: helmfile
-        sha256: 61e7fa5401269785d6ee7bc1eac21e614371c00c705fda6e2e9f9d02c0fbc7b3
+        sha256: aa8c5e0c0ebb331e5a3eacbe3ee4bacd45f8a0c6ef361a79dea23b7bf4c4a76f
 
   - name: k9s
     version: "0.51.0"
