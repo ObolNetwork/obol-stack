@@ -9,15 +9,16 @@
 prometheus:
   enabled: true
   prometheusSpec:
-    # Override the chart's v3.15.0 until kube-prometheus-stack ships v3.15.1+:
-    # built with Go 1.27.3 and an image CA store that distrusts the
-    # compromised eMudhra intermediates (CVE-2026-111943).
+    # Same tag as kube-prometheus-stack 94.1.0's default, pinned by digest.
+    # v3.15.1+ is required (Go 1.27.3, image CA store that distrusts the
+    # compromised eMudhra intermediates, CVE-2026-111943).
     image:
       registry: quay.io
       repository: prometheus/prometheus
-      # Manual pin (not Renovate-tracked): move tag and sha together.
-      tag: v3.15.1-distroless
-      sha: 451a845bae1d51622b41af1780eb2ad911bbb79a9855bc8e9bb67fabbc03f934
+      # Manual pin (not Renovate-tracked): move tag and sha together, and
+      # keep the tag in step with the chart's default on chart bumps.
+      tag: v3.16.0-distroless
+      sha: 9764044e09eb2c9e1abdb12d0f0188d4efb7384b0262d3c080f0fc59045c89ba
     serviceMonitorSelectorNilUsesHelmValues: false
     serviceMonitorSelector:
       matchLabels:
@@ -61,23 +62,25 @@ prometheus:
         memory: 2Gi
 
 prometheusOperator:
-  # Override the chart's v0.94.1 until kube-prometheus-stack ships v0.94.2+:
-  # v0.94.2 is a security rebuild (Go 1.27.3, busybox base without the
-  # distrusted Comodo AAA / emSign ECC G3 roots). Drop both pins with the
-  # next kube-prometheus-stack bump that defaults to >= v0.94.2.
+  # The chart's appVersion (v0.95.2, matching its CRDs), pinned by digest.
+  # v0.94.2+ is required (security rebuild: Go 1.27.3, busybox base without
+  # the distrusted Comodo AAA / emSign ECC G3 roots); v0.95.2 also fixes
+  # the v0.95.0/1 images for every platform but linux/amd64 (Apple Silicon).
+  # Keep operator and config-reloader on the chart's appVersion: the CRDs
+  # applied before the sync come from the same chart.
   image:
     registry: quay.io
     repository: prometheus-operator/prometheus-operator
     # Manual pin (not Renovate-tracked): move tag and sha together.
-    tag: v0.94.2
-    sha: c7edf0379b7271ef1705dce258d2bb73820e299cc95559369e9f6fc3321639ec
+    tag: v0.95.2
+    sha: 7986c2afa118c9dea07d01c5e1a29555824582e92f6ee8607591d1a7178acf29
   prometheusConfigReloader:
     image:
       registry: quay.io
       repository: prometheus-operator/prometheus-config-reloader
       # Manual pin (not Renovate-tracked): move tag and sha together.
-      tag: v0.94.2
-      sha: a1897c67478bc23434534e91ad3855280771196b1daf17144db9dbcb655bef71
+      tag: v0.95.2
+      sha: cc74ddedad4ab1c49446971f6d51302ad4303d8660a2018af925c7f62c114304
   resources:
     requests:
       cpu: 10m
@@ -121,17 +124,20 @@ defaultRules:
 
 grafana:
   enabled: true
-  # Override the chart's 13.2.3 until kube-prometheus-stack ships 13.2.7+:
-  # 13.2.4 through 13.2.7 are security releases (CVE-2026-15577,
-  # CVE-2026-33374, CVE-2026-93294, CVE-2026-100105, CVE-2026-103506,
-  # CVE-2026-88858, CVE-2026-102589, CVE-2026-107509, CVE-2026-110992,
-  # CVE-2026-107561, CVE-2026-88943, CVE-2026-88960).
+  # Same tag as the grafana subchart's default (14.6.1, appVersion 13.3.2),
+  # pinned by digest. 13.3.2 is the 13.3 line's 2026-11-24 security
+  # release, the same round as 13.2.7 (13.3.0-13.3.2 fix CVE-2026-15577,
+  # CVE-2026-33374, CVE-2026-93294, CVE-2026-100105, CVE-2026-88858,
+  # CVE-2026-102589, CVE-2026-107509, CVE-2026-110992, CVE-2026-107561,
+  # CVE-2026-88960). Grafana's advisory lists all of 13.3 as fixed for
+  # CVE-2026-88943 (fixed >= 13.2.7); CVE-2026-103506 only affected 13.2
+  # with an experimental feature toggle.
   image:
     registry: docker.io
     repository: grafana/grafana
     # Manual pin (not Renovate-tracked): move tag and sha together.
-    tag: 13.2.7-distroless
-    sha: 8ab7a89c158ef69de8ed6d7d7a34a2751de9ad2d2d51110546618da5aba19fcc
+    tag: 13.3.2-distroless
+    sha: d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7
   # Default kube-prometheus-stack dashboards (node-exporter, k8s compute
   # resources, kubelet, CoreDNS, Prometheus, …). Dashboards for disabled
   # components above are not rendered.
@@ -143,6 +149,15 @@ grafana:
   # is never needed — the login form and basic auth are disabled below.
   testFramework:
     enabled: false
+  # grafana chart 14.6 moved the liveness probe to /healthz, but with
+  # serve_from_sub_path every non-/api path 301s to root_url
+  # (SubPathRedirect), so /healthz would only ever "pass" as a redirect
+  # warning. /api/health is exempt from the redirect; keep the probe there
+  # (SQLite, so the database-outage concern behind the chart change does
+  # not apply).
+  livenessProbe:
+    httpGet:
+      path: /api/health
   # The dashboard/datasource sidecars only watch the monitoring namespace,
   # so a namespaced Role is enough. Cluster-wide would grant Grafana read on
   # every ConfigMap AND Secret in the cluster (wallet material included).

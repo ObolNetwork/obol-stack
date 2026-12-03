@@ -51,7 +51,7 @@ releases:
     namespace: monitoring
     createNamespace: true
     chart: prometheus-community/kube-prometheus-stack
-    version: 91.9.0
+    version: 94.1.0
     values:
       - ./values/monitoring.yaml.gotmpl
 
