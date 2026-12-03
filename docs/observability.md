@@ -638,23 +638,27 @@ without extra tooling.
 LiteLLM metric becomes a no-op. `include_labels` trims each one to bounded
 labels. LiteLLM rejects the whole callback (no metrics at all) if a group
 names a label the metric does not have, so the groups use only labels present
-in both v1.87 and v1.105.
+in both v1.105 (the shipped Obol fork) and v1.112.
 
 | Metric | Type | Labels kept |
 |---|---|---|
 | `litellm_llm_api_time_to_first_token_metric` | histogram (s) | `model`, `requested_model`, `model_id` |
 | `litellm_llm_api_latency_metric` | histogram (s) | same |
 | `litellm_request_total_latency_metric` | histogram (s) | same |
-| `litellm_input_tokens_metric_total`, `litellm_output_tokens_metric_total` | counter | same |
-| `litellm_deployment_total_requests_total`, `litellm_deployment_success_responses_total` | counter | `requested_model`, `litellm_model_name`, `model_id`, `api_base`, `api_provider` |
-| `litellm_deployment_failure_responses_total` | counter | above + `exception_status`, `exception_class` |
+| `litellm_input_tokens_metric_total`, `litellm_output_tokens_metric_total` | counter | same + `api_key_alias` |
+| `litellm_deployment_total_requests_total`, `litellm_deployment_success_responses_total` | counter | `requested_model`, `litellm_model_name`, `model_id`, `api_base`, `api_provider`, `api_key_alias` |
+| `litellm_deployment_failure_responses_total` | counter | `requested_model`, `litellm_model_name`, `model_id`, `api_base`, `api_provider`, `exception_status`, `exception_class` |
 | `litellm_deployment_state` | gauge (0 ok, 1 partial, 2 down) | `litellm_model_name`, `model_id`, `api_base`, `api_provider` |
 | `litellm_llm_api_failed_requests_metric_total` | counter | `model`, `model_id` |
 | `litellm_proxy_failed_requests_metric_total` | counter | `requested_model`, `exception_status`, `exception_class`, `route` |
 
-Dropped everywhere: `hashed_api_key`, `api_key_alias`, `team`, `team_alias`,
-`end_user`, `user`, `user_email`, `client_ip`, `user_agent`
-(`TestLiteLLMObservabilityDropsCallerLabels`).
+Dropped everywhere: `hashed_api_key`, `team`, `team_alias`, `end_user`,
+`user`, `user_email`, `client_ip`, `user_agent`
+(`TestLiteLLMObservabilityDropsCallerLabels`). `api_key_alias` is kept on the
+token and request counters only: it names the caller's LiteLLM token
+(the sub-agent's namespace, `hermes-<id>` for a host-managed Hermes,
+`None` for master-key calls), one value per agent, so per-agent usage is
+`sum by (api_key_alias) (rate(litellm_output_tokens_metric_total[5m]))`.
 
 Label meanings:
 
