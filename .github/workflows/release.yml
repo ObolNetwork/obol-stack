@@ -9,7 +9,13 @@
 #   - deb + rpm packages (linux amd64/arm64)
 #   - Homebrew formula pushed to ObolNetwork/homebrew-tap (stable tags only,
 #     and only when the HOMEBREW_TAP_GITHUB_TOKEN secret is configured — a
-#     fine-grained token with contents:write on the tap repo)
+#     fine-grained token with contents:write on the tap repo only).
+#     The current token was created 2026-12-03 and EXPIRES ~2027-12-04.
+#     Renew it before then (same scope; `gh secret set
+#     HOMEBREW_TAP_GITHUB_TOKEN -R ObolNetwork/obol-stack`). The "Decide
+#     goreleaser args" step reads the real expiry from GitHub on every
+#     release and warns from 30 days out; a dead token skips Homebrew
+#     instead of failing the release.
 #
 # How to use:
 #
@@ -107,6 +113,29 @@ jobs:
           if [ -z "$TAP_TOKEN" ]; then
             echo "::notice::HOMEBREW_TAP_GITHUB_TOKEN not configured — skipping Homebrew tap publish"
             ARGS="$ARGS --skip=homebrew"
+          else
+            # Check the token can still reach the tap, and read its expiry
+            # from the header GitHub returns for fine-grained tokens.
+            headers=$(mktemp)
+            code=$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' \
+              -H "Authorization: Bearer $TAP_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/ObolNetwork/homebrew-tap || echo 000)
+            if [ "$code" != "200" ]; then
+              echo "::warning::HOMEBREW_TAP_GITHUB_TOKEN cannot read ObolNetwork/homebrew-tap (HTTP $code; expired or revoked?) — skipping Homebrew tap publish. Renew it: gh secret set HOMEBREW_TAP_GITHUB_TOKEN -R ObolNetwork/obol-stack"
+              ARGS="$ARGS --skip=homebrew"
+            else
+              expiry=$(grep -i '^github-authentication-token-expiration:' "$headers" | cut -d' ' -f2- | tr -d '\r')
+              if [ -n "$expiry" ]; then
+                days=$(( ($(date -d "$expiry" +%s) - $(date +%s)) / 86400 ))
+                if [ "$days" -le 30 ]; then
+                  echo "::warning::HOMEBREW_TAP_GITHUB_TOKEN expires in $days days ($expiry). Renew it: gh secret set HOMEBREW_TAP_GITHUB_TOKEN -R ObolNetwork/obol-stack"
+                else
+                  echo "HOMEBREW_TAP_GITHUB_TOKEN valid until $expiry ($days days)"
+                fi
+              fi
+            fi
+            rm -f "$headers"
           fi
           echo "args=$ARGS" >> "$GITHUB_OUTPUT"
 
