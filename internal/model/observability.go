@@ -1,6 +1,10 @@
 package model
 
-import "slices"
+import (
+	"slices"
+
+	"gopkg.in/yaml.v3"
+)
 
 // LiteLLM Prometheus metrics (docs/observability.md "LLM performance").
 //
@@ -13,9 +17,12 @@ import "slices"
 // trims each metric's label set. LiteLLM rejects the whole config (the
 // callback fails to start) if include_labels names a label the metric does not
 // define, so every group below uses labels that exist on that metric in both
-// the pinned image (upstream v1.87) and v1.105. Per-key / per-user labels
-// (hashed_api_key, api_key_alias, team, team_alias, end_user, user,
-// user_email, client_ip, user_agent) are dropped everywhere.
+// the pinned image (Obol fork of upstream v1.105) and v1.112. Per-key /
+// per-user labels (hashed_api_key, team, team_alias, end_user, user,
+// user_email, client_ip, user_agent) are dropped everywhere. api_key_alias is
+// kept on the token and request groups: it is the caller's litellm-clients
+// alias (one value per agent, plus none for the master key), so cardinality
+// stays bounded by the number of agents.
 //
 // The TTFT / latency / token metrics carry no api_base label; dashboards join
 // them to litellm_deployment_state on model_id to get the upstream.
@@ -34,7 +41,13 @@ type liteLLMMetricGroup struct {
 	group   string
 	metrics []string
 	labels  []string // nil: keep LiteLLM's default labels
+	// perCaller appends api_key_alias to labels. Groups that gained it
+	// after release are migrated on existing stacks (see
+	// EnsureLiteLLMObservability).
+	perCaller bool
 }
+
+const callerLabel = "api_key_alias"
 
 var liteLLMMetricGroups = []liteLLMMetricGroup{
 	{
@@ -52,7 +65,8 @@ var liteLLMMetricGroups = []liteLLMMetricGroup{
 			"litellm_input_tokens_metric",
 			"litellm_output_tokens_metric",
 		},
-		labels: []string{"model", "requested_model", "model_id"},
+		labels:    []string{"model", "requested_model", "model_id"},
+		perCaller: true,
 	},
 	{
 		group: "obol-deployment-requests",
@@ -60,7 +74,8 @@ var liteLLMMetricGroups = []liteLLMMetricGroup{
 			"litellm_deployment_total_requests",
 			"litellm_deployment_success_responses",
 		},
-		labels: []string{"requested_model", "litellm_model_name", "model_id", "api_base", "api_provider"},
+		labels:    []string{"requested_model", "litellm_model_name", "model_id", "api_base", "api_provider"},
+		perCaller: true,
 	},
 	{
 		group:   "obol-deployment-failures",
@@ -88,15 +103,7 @@ var liteLLMMetricGroups = []liteLLMMetricGroup{
 // LiteLLMObservabilitySettings returns the litellm_settings keys the stack
 // sets for Prometheus. Each call returns fresh values.
 func LiteLLMObservabilitySettings() map[string]any {
-	groups := make([]any, 0, len(liteLLMMetricGroups))
-	for _, g := range liteLLMMetricGroups {
-		entry := map[string]any{"group": g.group, "metrics": toAnySlice(g.metrics)}
-		if g.labels != nil {
-			entry["include_labels"] = toAnySlice(g.labels)
-		}
-
-		groups = append(groups, entry)
-	}
+	groups := liteLLMMetricsConfig(true)
 
 	buckets := make([]any, len(liteLLMLatencyBuckets))
 	for i, b := range liteLLMLatencyBuckets {
@@ -111,10 +118,41 @@ func LiteLLMObservabilitySettings() map[string]any {
 	}
 }
 
+// liteLLMMetricsConfig renders prometheus_metrics_config; withCaller=false
+// is the default shipped before per-caller keys (v0.19).
+func liteLLMMetricsConfig(withCaller bool) []any {
+	groups := make([]any, 0, len(liteLLMMetricGroups))
+	for _, g := range liteLLMMetricGroups {
+		entry := map[string]any{"group": g.group, "metrics": toAnySlice(g.metrics)}
+		if g.labels != nil {
+			labels := slices.Clone(g.labels)
+			if withCaller && g.perCaller {
+				labels = append(labels, callerLabel)
+			}
+			entry["include_labels"] = toAnySlice(labels)
+		}
+
+		groups = append(groups, entry)
+	}
+
+	return groups
+}
+
+// sameYAML reports whether a and b serialise to the same YAML, so a value
+// parsed from a ConfigMap compares equal to one built in Go.
+func sameYAML(a, b any) bool {
+	ra, errA := yaml.Marshal(a)
+	rb, errB := yaml.Marshal(b)
+
+	return errA == nil && errB == nil && string(ra) == string(rb)
+}
+
 // EnsureLiteLLMObservability adds the Prometheus settings to cfg's
 // litellm_settings without overriding anything the operator set: the
 // prometheus callback is appended to an existing callbacks list, and the
-// other keys are only filled in when absent. Returns true if cfg changed.
+// other keys are only filled in when absent. A prometheus_metrics_config
+// still equal to the previous stack default is replaced by the current one
+// (an operator-edited one is left alone). Returns true if cfg changed.
 //
 // Existing stacks keep their live litellm-config ConfigMap across upgrades
 // (llm.yaml renders it via lookup), so this is what turns metrics on for
@@ -142,6 +180,11 @@ func EnsureLiteLLMObservability(cfg *LiteLLMConfig) bool {
 			return changed
 		}
 
+		changed = true
+	}
+
+	if sameYAML(s["prometheus_metrics_config"], liteLLMMetricsConfig(false)) {
+		s["prometheus_metrics_config"] = liteLLMMetricsConfig(true)
 		changed = true
 	}
 
@@ -179,4 +222,41 @@ func toAnySlice(in []string) []any {
 	}
 
 	return out
+}
+
+// LiteLLM per-caller keys (base/files/obol_auth.py, CLAUDE.md "LiteLLM
+// gateway"): general_settings.custom_auth loads the hook the litellm pod's
+// init container copies next to config.yaml.
+
+// LiteLLMAuthSettings returns the general_settings keys that turn on the
+// per-caller key hook. Each call returns fresh values.
+func LiteLLMAuthSettings() map[string]any {
+	return map[string]any{
+		"custom_auth":                   "obol_auth.user_api_key_auth",
+		"custom_auth_run_common_checks": true,
+	}
+}
+
+// EnsureLiteLLMAuth sets the per-caller key settings in cfg's
+// general_settings, overriding other values: agents get tokens the hook must
+// check. Returns true if cfg changed.
+//
+// Only call it after the base chart sync (`obol stack up`, `obol upgrade`)
+// and only when LiteLLMAuthHookDeployed: a LiteLLM pod from an older chart has
+// no obol_auth.py and would not start with custom_auth set. Other writers
+// keep the keys because they preserve general_settings.
+func EnsureLiteLLMAuth(cfg *LiteLLMConfig) bool {
+	if cfg.GeneralSettings == nil {
+		cfg.GeneralSettings = map[string]any{}
+	}
+
+	changed := false
+	for key, value := range LiteLLMAuthSettings() {
+		if cfg.GeneralSettings[key] != value {
+			cfg.GeneralSettings[key] = value
+			changed = true
+		}
+	}
+
+	return changed
 }
