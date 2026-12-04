@@ -61,24 +61,24 @@ fi
 # TestManifestMatchesObolup keeps them equal to manifest.yaml, so a version
 # bump here must be paired with the manifest version AND sha256 update.
 # renovate: datasource=github-releases depName=kubernetes/kubernetes
-readonly KUBECTL_VERSION="1.37.2"
+readonly KUBECTL_VERSION="1.37.3"
 # renovate: datasource=github-releases depName=helm/helm
 readonly HELM_VERSION="4.3.2"
 # renovate: datasource=github-releases depName=k3d-io/k3d
 readonly K3D_VERSION="5.9.0"
 # renovate: datasource=github-releases depName=helmfile/helmfile
-readonly HELMFILE_VERSION="1.8.4"
+readonly HELMFILE_VERSION="1.8.6"
 # renovate: datasource=github-releases depName=derailed/k9s
 readonly K9S_VERSION="0.51.0"
 # renovate: datasource=github-releases depName=databus23/helm-diff
-readonly HELM_DIFF_VERSION="3.15.15"
+readonly HELM_DIFF_VERSION="3.15.16"
 # Ollama is the exception: obolup.sh installs it itself (install_ollama),
 # from the GitHub release, verified against these sha256 values. Renovate
 # bumps OLLAMA_VERSION only; TestObolupOllamaPins fails until
 # OLLAMA_SHA256_VERSION and every sha256 below are updated from the release's
 # sha256sum.txt (https://github.com/ollama/ollama/releases/download/v<V>/sha256sum.txt).
 # renovate: datasource=github-releases depName=ollama/ollama
-readonly OLLAMA_VERSION="0.40.17"
+readonly OLLAMA_VERSION="0.40.21"
 readonly OLLAMA_SHA256_VERSION="0.40.17"
 readonly OLLAMA_SHA256_LINUX_AMD64="1df9d6228bac5a22e420b242708c0d10e5b886db97bab99d446a41760f4e79af"
 readonly OLLAMA_SHA256_LINUX_ARM64="0ec632480057cef6300459d1fa7dbbb3fc188b9a7d56cd0b0a72d05927d90ecc"
