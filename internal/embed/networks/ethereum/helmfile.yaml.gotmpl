@@ -248,7 +248,7 @@ releases:
             {{- end }}
             {{- else if eq .Values.consensusClient "prysm" }}
             # renovate: datasource=github-releases depName=OffchainLabs/prysm
-            tag: v7.3.3
+            tag: v7.4.0
             {{- else if eq .Values.consensusClient "teku" }}
             # renovate: datasource=github-releases depName=Consensys/teku
             tag: "26.11.1"
@@ -273,7 +273,7 @@ releases:
             # alpha.18 changed the on-disk format: data from older Silver
             # needs a fresh checkpoint sync (obol network sync checks this).
             # renovate: datasource=docker depName=ghcr.io/gattaca-com/silver
-            tag: v0.1.0-alpha.26
+            tag: v0.1.0-alpha.27
             {{- end }}
           {{- if eq .Values.consensusClient "silver" }}
           httpPort: {{ $beaconPort }}
