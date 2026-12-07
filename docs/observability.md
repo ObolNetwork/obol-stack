@@ -626,9 +626,10 @@ without extra tooling.
   model names, upstream URLs and token counts, no keys. (A paid offer with
   `--upstream litellm` already forwards paid requests with the master key, so
   its public surface is unchanged.)
-- **Versions.** Works on the pinned fork image (upstream v1.87) and on v1.105:
-  the callback is not licence-gated in either, and both emit the same metric
-  names and label sets with this config. Checked by running both fork
+- **Versions.** The pinned fork image is upstream v1.112.1 (fork `main`
+  `7b94eda`, image `sha-7b94eda`). The config was also checked on v1.87 and
+  v1.105: the callback is not licence-gated in any of them, and all emit the
+  same metric names and label sets with this config. Checked by running both fork
   sources against fake upstreams, scraping them with Prometheus and evaluating
   the rules and dashboard queries.
 
@@ -638,7 +639,7 @@ without extra tooling.
 LiteLLM metric becomes a no-op. `include_labels` trims each one to bounded
 labels. LiteLLM rejects the whole callback (no metrics at all) if a group
 names a label the metric does not have, so the groups use only labels present
-in both v1.105 (the shipped Obol fork) and v1.112.
+in both v1.105 (the previous Obol fork image) and v1.112 (the shipped one).
 
 | Metric | Type | Labels kept |
 |---|---|---|

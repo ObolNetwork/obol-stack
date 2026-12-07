@@ -319,7 +319,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: prepare-litellm-config
-          image: ghcr.io/obolnetwork/litellm:sha-7e1e353@sha256:cc12fd18c31c60d1b4fa46d106c67daaafd721420c034549439ce2fd02df141e
+          image: ghcr.io/obolnetwork/litellm:sha-7b94eda@sha256:adc61694347d0f3194386150079baef5af33e062e3c66ff3da8da7f39c8de7f1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -355,7 +355,7 @@ spec:
           # No Postgres required — /model/new and /model/delete work via
           # in-memory router + config.yaml persistence.
           # Source: https://github.com/ObolNetwork/litellm
-          image: ghcr.io/obolnetwork/litellm:sha-7e1e353@sha256:cc12fd18c31c60d1b4fa46d106c67daaafd721420c034549439ce2fd02df141e
+          image: ghcr.io/obolnetwork/litellm:sha-7b94eda@sha256:adc61694347d0f3194386150079baef5af33e062e3c66ff3da8da7f39c8de7f1
           imagePullPolicy: IfNotPresent
           # PSS Restricted: drop all caps, no privilege escalation, RO rootfs.
           # Python writes are funneled to the emptyDir mounts below.
