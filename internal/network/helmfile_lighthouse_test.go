@@ -11,22 +11,33 @@ import (
 // candidate that schedules Hoodi's Gloas fork on Hoodi only: every other
 // network stays on the renovate-tracked stable pin.
 func TestEthereumHelmfile_LighthouseHoodiPin(t *testing.T) {
+	testHoodiOnlyPin(t, "lighthouse", "v8.4.0-rc.1", "v8.3.3")
+}
+
+// TestEthereumHelmfile_GrandineHoodiPin: Grandine's Hoodi-fork release is a
+// release candidate too, pinned on Hoodi only.
+func TestEthereumHelmfile_GrandineHoodiPin(t *testing.T) {
+	testHoodiOnlyPin(t, "grandine", "3.0.0-rc.5", "2.0.6")
+}
+
+func testHoodiOnlyPin(t *testing.T, client, hoodi, stable string) {
+	t.Helper()
 	for net, want := range map[string]string{
-		"hoodi":   "v8.4.0-rc.1",
-		"sepolia": "v8.3.3",
-		"mainnet": "v8.3.3",
+		"hoodi":   hoodi,
+		"sepolia": stable,
+		"mainnet": stable,
 	} {
 		t.Run(net, func(t *testing.T) {
 			state := renderEthereumHelmfile(t, map[string]any{
-				"id": net + "-node", "network": net, "executionClient": "reth", "consensusClient": "lighthouse", "mode": "full",
+				"id": net + "-node", "network": net, "executionClient": "reth", "consensusClient": client, "mode": "full",
 			})
-			lh := clientValues(t, state, "lighthouse")
+			lh := clientValues(t, state, client)
 			image, ok := lh["image"].(map[string]any)
 			if !ok {
-				t.Fatalf("lighthouse has no image block: %v", lh)
+				t.Fatalf("%s has no image block: %v", client, lh)
 			}
 			if got := fmt.Sprint(image["tag"]); got != want {
-				t.Fatalf("lighthouse tag on %s = %q, want %q", net, got, want)
+				t.Fatalf("%s tag on %s = %q, want %q", client, net, got, want)
 			}
 		})
 	}
