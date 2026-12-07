@@ -71,6 +71,14 @@ metadata:
 spec:
   forwardAuth:
     address: http://x402-verifier.x402.svc.cluster.local:8080/verify
+    # Traefik's default, set explicitly because 3.8 warns when it is unset:
+    # the verifier gets the X-Forwarded-* values Traefik computed (from its
+    # entrypoint's forwardedHeaders trust), never ones a client sent
+    # straight to this middleware. It reads -Uri, -Method, -Host and -Proto.
+    trustForwardHeader: false
+    # Bound the verifier's response (a 402 page can carry storefront
+    # branding: custom CSS and inline logos), 4 MiB.
+    maxResponseBodySize: 4194304
     authResponseHeaders:
       - X-Payment-Response
       # Identity facts set by the verifier. Listing them here makes Traefik
