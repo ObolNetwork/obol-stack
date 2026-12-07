@@ -406,8 +406,11 @@ func Down(cfg *config.Config, u *ui.UI, skipConfirm bool) error {
 		return nil
 	}
 
-	// Stop the DNS resolver container
-	dns.Stop()
+	// Stop the DNS resolver container, unless another obol stack on this
+	// machine still relies on it.
+	if others := otherObolClustersFn(stackID); len(others) == 0 {
+		dns.Stop()
+	}
 
 	return backend.Down(cfg, u, stackID)
 }
@@ -471,9 +474,16 @@ func Purge(cfg *config.Config, u *ui.UI, force, skipConfirm bool) error {
 	// Docker's predefined CIDR pool over repeated dev cycles.
 	reclaimLeakedDevK3dNetworks(u)
 
-	// Stop DNS resolver and remove system resolver config
-	dns.Stop()
-	dns.RemoveSystemResolver()
+	// Stop the DNS resolver and remove the system resolver config and the
+	// /etc/hosts block. They are shared by every obol stack on this
+	// machine (all of them answer obol.stack), so keep them while another
+	// one is still there.
+	if others := otherObolClustersFn(stackID); len(others) > 0 {
+		u.Infof("Kept the obol.stack DNS resolver and /etc/hosts entries: still used by %s", strings.Join(others, ", "))
+	} else {
+		dns.Stop()
+		dns.RemoveSystemResolver()
+	}
 
 	// Remove stack config directory
 	if err := os.RemoveAll(cfg.ConfigDir); err != nil {
@@ -1882,4 +1892,29 @@ func hasLiveK3dCluster(containers []string) bool {
 		}
 	}
 	return false
+}
+
+// otherObolClustersFn lists the obol k3d clusters on this machine other than
+// stackID's (from the k3d.cluster container label). Swappable for tests.
+var otherObolClustersFn = func(stackID string) []string {
+	out, err := exec.Command("docker", "ps", "-a", "--filter", "label=k3d.cluster",
+		"--format", `{{.Label "k3d.cluster"}}`).Output()
+	if err != nil {
+		return nil
+	}
+	return otherObolClusters(string(out), stackID)
+}
+
+func otherObolClusters(labels, stackID string) []string {
+	self := "obol-stack-" + stackID
+	seen := map[string]bool{}
+	var others []string
+	for name := range strings.FieldsSeq(labels) {
+		if !strings.HasPrefix(name, "obol-stack-") || name == self || seen[name] {
+			continue
+		}
+		seen[name] = true
+		others = append(others, name)
+	}
+	return others
 }
