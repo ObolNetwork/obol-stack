@@ -75,21 +75,44 @@ func parseStatefulSetImages(raw []byte) (map[string]string, error) {
 
 // clientBranch matches a client branch of the image tag block in the
 // ethereum helmfile, e.g. `eq .Values.consensusClient "silver"`.
+// networkBranch matches a per-network pin inside a client branch, e.g. a
+// release candidate pinned on Hoodi only: `if eq .Values.network "hoodi"`.
 var (
-	clientBranch = regexp.MustCompile(`eq \.Values\.(?:execution|consensus)Client "([a-z0-9-]+)"`)
-	tagLine      = regexp.MustCompile(`^\s*tag:\s*"?([A-Za-z0-9._+-]+)"?\s*$`)
+	clientBranch  = regexp.MustCompile(`eq \.Values\.(?:execution|consensus)Client "([a-z0-9-]+)"`)
+	networkBranch = regexp.MustCompile(`^\s*\{\{-?\s*if eq \.Values\.network "([a-z0-9-]+)"`)
+	elseLine      = regexp.MustCompile(`^\s*\{\{-?\s*else\s*-?\}\}`)
+	endLine       = regexp.MustCompile(`^\s*\{\{-?\s*end\s*-?\}\}`)
+	tagLine       = regexp.MustCompile(`^\s*tag:\s*"?([A-Za-z0-9._+-]+)"?\s*$`)
 )
 
 // pinnedImageTags reads the image tag the ethereum helmfile pins for each
-// client: the first `tag:` line after a client's branch, before any other
-// branch.
-func pinnedImageTags(helmfile []byte) map[string]string {
+// client on network: the first `tag:` line after a client's branch, before
+// any other branch. Inside a client branch, an `if eq .Values.network "<n>"`
+// / `else` / `end` block picks the tag for network; an empty network takes
+// the else (default) pin.
+func pinnedImageTags(helmfile []byte, network string) map[string]string {
 	tags := map[string]string{}
 	client := ""
+	inNet, netMatch := false, false
 
 	for line := range strings.SplitSeq(string(helmfile), "\n") {
+		if client != "" {
+			if m := networkBranch.FindStringSubmatch(line); m != nil {
+				inNet, netMatch = true, m[1] == network
+				continue
+			}
+			if inNet && elseLine.MatchString(line) {
+				netMatch = !netMatch
+				continue
+			}
+			if inNet && endLine.MatchString(line) {
+				inNet = false
+				continue
+			}
+		}
+
 		if m := clientBranch.FindStringSubmatch(line); m != nil {
-			client = m[1]
+			client, inNet = m[1], false
 			continue
 		}
 
@@ -98,11 +121,14 @@ func pinnedImageTags(helmfile []byte) map[string]string {
 		}
 
 		if m := tagLine.FindStringSubmatch(line); m != nil {
+			if inNet && !netMatch {
+				continue
+			}
 			if _, seen := tags[client]; !seen {
 				tags[client] = m[1]
 			}
 
-			client = ""
+			client, inNet = "", false
 		}
 	}
 
@@ -228,7 +254,7 @@ func guardSyncImages(cfg *config.Config, u *ui.UI, d Deployment, deploymentDir s
 		return nil //nolint:nilerr // not deployed or cluster unreachable: nothing live to compare
 	}
 
-	plan := planSyncImages(d, live, pinnedImageTags(oldHelmfile), pinnedImageTags(newHelmfile), overrides)
+	plan := planSyncImages(d, live, pinnedImageTags(oldHelmfile, d.Network), pinnedImageTags(newHelmfile, d.Network), overrides)
 	ident := d.Identifier()
 
 	for _, dr := range plan.Drift {

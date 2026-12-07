@@ -485,6 +485,12 @@ export function NewListingDialog({ open, onClose }: NewListingDialogProps) {
                 ]}
               />
             </Box>
+            {priceUnit === 'mtok' ? (
+              <Box css={{ marginTop: 6, fontSize: '$1', color: '$muted' }}>
+                Charged as a flat price per request, estimated at 1,000 tokens,
+                whatever the response length.
+              </Box>
+            ) : null}
           </FormField>
 
           <FormField

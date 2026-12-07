@@ -550,7 +550,7 @@ func TestFormatOfferPrice(t *testing.T) {
 				Asset: monetizeapi.ServiceOfferAsset{Symbol: "USDC"},
 				Price: monetizeapi.ServiceOfferPriceTable{PerMTok: "5"},
 			},
-			"5 USDC per MTok",
+			"5 USDC per MTok (charged flat per request, as 1000 tokens)",
 		},
 		{
 			"per hour",

@@ -29,7 +29,7 @@ const (
 	hermesDataPVC      = "hermes-data"
 	hermesAPIPath      = "/health"
 	// renovate: datasource=docker depName=nousresearch/hermes-agent
-	defaultHermesImage = "nousresearch/hermes-agent:v2026.9.24"
+	defaultHermesImage = "nousresearch/hermes-agent:v0.23.4"
 )
 
 // agentLabels returns the standard label set we attach to every primitive
@@ -417,6 +417,11 @@ func agentPodSpec(agent *monetizeapi.Agent) map[string]any {
 		// follow or every file-tool write is denied.
 		map[string]any{"name": "HERMES_WRITE_SAFE_ROOT", "value": "/data/.hermes:/tmp"},
 		map[string]any{"name": "HOME", "value": "/data/.hermes/home"},
+		// Up to v2026.9.x the image baked this; v0.2x images dropped it and
+		// default security.allow_lazy_installs to true, so every boot would
+		// fetch catalog "default" plugins (live remote catalog) and their
+		// Python deps into the PVC. Keep the sealed image venv the only code.
+		map[string]any{"name": "HERMES_DISABLE_LAZY_INSTALLS", "value": "1"},
 		map[string]any{"name": "API_SERVER_ENABLED", "value": "true"},
 		map[string]any{"name": "API_SERVER_HOST", "value": "0.0.0.0"},
 		map[string]any{"name": "API_SERVER_PORT", "value": fmt.Sprint(hermesPort)},

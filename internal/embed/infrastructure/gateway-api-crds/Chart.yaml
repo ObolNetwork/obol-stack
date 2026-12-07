@@ -12,4 +12,4 @@ version: 0.1.0
 # scripts/update-gateway-api-crds.sh, which rewrites crds/ and this line;
 # TestGatewayAPICRDsMatchAppVersion fails if they drift.
 # renovate: datasource=github-releases depName=kubernetes-sigs/gateway-api
-appVersion: "v1.6.3"
+appVersion: "v1.7.0"

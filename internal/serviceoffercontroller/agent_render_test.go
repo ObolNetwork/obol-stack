@@ -118,6 +118,8 @@ func TestAgentManifests_DeploymentEnvCarriesContext(t *testing.T) {
 		"HERMES_WRITE_SAFE_ROOT": "/data/.hermes:/tmp",
 		// No messaging platforms are configured; the gateway stays closed.
 		"GATEWAY_ALLOW_ALL_USERS": "false",
+		// v0.2x images no longer bake it: no runtime plugin/dependency fetches.
+		"HERMES_DISABLE_LAZY_INSTALLS": "1",
 	}
 	got := make(map[string]string)
 	for _, e := range envs {

@@ -61,13 +61,13 @@ fi
 # TestManifestMatchesObolup keeps them equal to manifest.yaml, so a version
 # bump here must be paired with the manifest version AND sha256 update.
 # renovate: datasource=github-releases depName=kubernetes/kubernetes
-readonly KUBECTL_VERSION="1.37.2"
+readonly KUBECTL_VERSION="1.37.3"
 # renovate: datasource=github-releases depName=helm/helm
 readonly HELM_VERSION="4.3.2"
 # renovate: datasource=github-releases depName=k3d-io/k3d
 readonly K3D_VERSION="5.9.0"
 # renovate: datasource=github-releases depName=helmfile/helmfile
-readonly HELMFILE_VERSION="1.8.4"
+readonly HELMFILE_VERSION="1.8.5"
 # renovate: datasource=github-releases depName=derailed/k9s
 readonly K9S_VERSION="0.51.0"
 # renovate: datasource=github-releases depName=databus23/helm-diff
@@ -78,12 +78,12 @@ readonly HELM_DIFF_VERSION="3.15.15"
 # OLLAMA_SHA256_VERSION and every sha256 below are updated from the release's
 # sha256sum.txt (https://github.com/ollama/ollama/releases/download/v<V>/sha256sum.txt).
 # renovate: datasource=github-releases depName=ollama/ollama
-readonly OLLAMA_VERSION="0.40.17"
-readonly OLLAMA_SHA256_VERSION="0.40.17"
-readonly OLLAMA_SHA256_LINUX_AMD64="1df9d6228bac5a22e420b242708c0d10e5b886db97bab99d446a41760f4e79af"
-readonly OLLAMA_SHA256_LINUX_ARM64="0ec632480057cef6300459d1fa7dbbb3fc188b9a7d56cd0b0a72d05927d90ecc"
-readonly OLLAMA_SHA256_LINUX_AMD64_ROCM="830e7068a16a3946edb1ee23f3ba455c9f966f9155be9934ca87f62004e20fe7"
-readonly OLLAMA_SHA256_DARWIN="86756dc45f30e1447fc9626f828ab6098c26d8c5cc3620bab689f4cbb5411469"
+readonly OLLAMA_VERSION="0.40.19"
+readonly OLLAMA_SHA256_VERSION="0.40.19"
+readonly OLLAMA_SHA256_LINUX_AMD64="8eb99f9dd91c82f4c51a2c891415bfbdf07bd43f627d82514c47dfd613d2070f"
+readonly OLLAMA_SHA256_LINUX_ARM64="29e1dd8826628d73c49655b497c70cb3f3c40f7d0d43ca8f8a150a4e6e4dbc72"
+readonly OLLAMA_SHA256_LINUX_AMD64_ROCM="a0441f39adf2c4da3e9513ee8f24e088fdcbc6236eef715e5db0fc2c5ba59985"
+readonly OLLAMA_SHA256_DARWIN="86ece905ada3d389e182426a77ac7dc4311c654ce578810be1a7fdfa9b9a3ef0"
 
 # Repository URL for building from source
 readonly OBOL_REPO_URL="git@github.com:ObolNetwork/obol-stack.git"

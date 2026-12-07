@@ -51,7 +51,7 @@ releases:
     namespace: monitoring
     createNamespace: true
     chart: prometheus-community/kube-prometheus-stack
-    version: 91.9.0
+    version: 94.1.0
     values:
       - ./values/monitoring.yaml.gotmpl
 
@@ -82,7 +82,7 @@ releases:
     namespace: traefik
     createNamespace: true
     chart: traefik/traefik
-    version: 42.4.3
+    version: 43.0.0
     # The metrics ServiceMonitor below needs the monitoring.coreos.com CRDs;
     # the Gateway/GatewayClass the chart renders need the Gateway API CRDs.
     needs:
@@ -90,14 +90,14 @@ releases:
       - kube-system/gateway-api-crds
     values:
       # Pinned separately from the chart so Traefik security patches can
-      # land without a chart bump. v3.7.20 fixes every advisory published
-      # through 2026-11-24 (e.g. GHSA-f52w-8j3h-j724, GHSA-cp28-5662-543f,
-      # GHSA-v67p-phpq-fc8x, GHSA-w4v4-9rw7-5326, GHSA-rf44-j88r-hh8c).
-      # Traefik v3.7 supports Gateway API v1.6.x (gateway-api-crds above);
-      # v3.8 needs chart 43 and Gateway API v1.7.
+      # land without a chart bump. v3.8.0 fixes every advisory published
+      # through 2026-11-24 (e.g. GHSA-9657-c2gv-wjpj, GHSA-42x2-976f-ph52,
+      # GHSA-3rh5-223h-cpwr, GHSA-cp28-5662-543f, GHSA-rf44-j88r-hh8c).
+      # Traefik v3.8 needs Gateway API v1.7.x (gateway-api-crds above) and
+      # chart 43+ (ListenerSet RBAC).
       - image:
           # renovate: datasource=docker depName=traefik
-          tag: v3.7.20
+          tag: v3.8.0
       # Drop request headers whose names alias another header (X_Verified_Wallet,
       # X.Verified.Wallet, ...). The x402 ForwardAuth middlewares overwrite
       # the dash form of identity headers (X-Verified-Wallet, X-Payment-Payer)
@@ -225,7 +225,7 @@ releases:
     namespace: reloader
     createNamespace: true
     chart: stakater/reloader
-    version: 2.2.20
+    version: 2.2.21
     values:
       - reloader:
           deployment:

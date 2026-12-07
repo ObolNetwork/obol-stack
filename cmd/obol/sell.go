@@ -149,7 +149,7 @@ Examples:
 			},
 			&cli.StringFlag{
 				Name:  "per-mtok",
-				Usage: "Per-million-tokens price in the selected payment token (charged as an approximation at 1000 tok/request)",
+				Usage: "Per-million-tokens price in the selected payment token. Charged as a flat price per request (this price × 1000 tokens), whatever the response length",
 			},
 			&cli.StringFlag{
 				Name:    "network",
@@ -590,7 +590,7 @@ gateway overwrites the model field of every buyer request with it.`,
 			},
 			&cli.StringFlag{
 				Name:  "per-mtok",
-				Usage: "Per-million-tokens price in the selected payment token (charged as an approximation at 1000 tok/request)",
+				Usage: "Per-million-tokens price in the selected payment token. Charged as a flat price per request (this price × 1000 tokens), whatever the response length",
 			},
 			&cli.StringFlag{
 				Name:  "per-hour",
@@ -1477,7 +1477,7 @@ func formatOfferPrice(p monetizeapi.ServiceOfferPayment) string {
 	case p.Price.PerRequest != "":
 		return fmt.Sprintf("%s%s per request", p.Price.PerRequest, suffix)
 	case p.Price.PerMTok != "":
-		return fmt.Sprintf("%s%s per MTok", p.Price.PerMTok, suffix)
+		return fmt.Sprintf("%s%s per MTok (charged flat per request, as 1000 tokens)", p.Price.PerMTok, suffix)
 	case p.Price.PerHour != "":
 		return fmt.Sprintf("%s%s per hour", p.Price.PerHour, suffix)
 	default:
@@ -2820,7 +2820,7 @@ Examples:
 			},
 			&cli.StringFlag{
 				Name:  "per-mtok",
-				Usage: "New per-million-tokens price in the selected payment token",
+				Usage: "New per-million-tokens price in the selected payment token, charged as a flat price per request (× 1000 tokens)",
 			},
 			&cli.StringFlag{
 				Name:  "per-hour",

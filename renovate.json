@@ -90,7 +90,7 @@
     },
     {
       "customType": "regex",
-      "description": "Track the Hermes agent Docker image tag pinned in Go constants. Both the master agent (internal/hermes/hermes.go) and CRD sub-agents (internal/serviceoffercontroller/agent_render.go) read from a `nousresearch/hermes-agent:vYYYY.M.P` const that lacks a clean version-only field, so this regex captures the version suffix after the last colon as `currentValue`. The annotation form mirrors the Go-constant Helm chart manager above.",
+      "description": "Track the Hermes agent Docker image tag pinned in Go constants. Both the master agent (internal/hermes/hermes.go) and CRD sub-agents (internal/serviceoffercontroller/agent_render.go) read from a `nousresearch/hermes-agent:vX.Y.Z` const that lacks a clean version-only field, so this regex captures the version suffix after the last colon as `currentValue`. The annotation form mirrors the Go-constant Helm chart manager above.",
       "matchStrings": [
         "//\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\s*\\n\\s*\\w+\\s*=\\s*\"[^\"]*:(?<currentValue>[^\"]+)\""
       ],
@@ -624,14 +624,14 @@
       "groupSlug": "storefront-npm-minor-patch"
     },
     {
-      "description": "Traefik image is pinned separately from chart 42.x so patches land without a chart bump. Traefik v3.8 needs chart 43 and Gateway API v1.7 CRDs: lift this cap together with the chart major and the gateway-api cap below.",
+      "description": "Traefik image is pinned separately from chart 43.x so patches land without a chart bump. Each Traefik minor raises the Gateway API CRD version it needs (v3.8 needs v1.7): lift this cap together with the chart major and the gateway-api cap below, after reading the Traefik migration notes.",
       "matchDatasources": [
         "docker"
       ],
       "matchPackageNames": [
         "traefik"
       ],
-      "allowedVersions": "<3.8.0"
+      "allowedVersions": "<3.9.0"
     },
     {
       "description": "Group the annotated infrastructure image pins (Helm value overrides) with the infrastructure chart PR: they override chart defaults and should move with them.",
@@ -661,11 +661,11 @@
       "groupName": "Infrastructure image pins"
     },
     {
-      "description": "Gateway API CRDs: Traefik v3.7 supports v1.6.x. Stay on 1.6 until Traefik moves to v3.8 (chart 43). Every bump re-vendors the CRDs via scripts/update-gateway-api-crds.sh (requires RENOVATE_ALLOWED_COMMANDS in .github/workflows/renovate.yml, as for the Scalar SRI task).",
+      "description": "Gateway API CRDs: Traefik v3.8 supports v1.7.x. Stay on 1.7 until Traefik moves to the minor that supports 1.8. Every bump re-vendors the CRDs via scripts/update-gateway-api-crds.sh (requires RENOVATE_ALLOWED_COMMANDS in .github/workflows/renovate.yml, as for the Scalar SRI task).",
       "matchPackageNames": [
         "kubernetes-sigs/gateway-api"
       ],
-      "allowedVersions": "<1.7.0",
+      "allowedVersions": "<1.8.0",
       "labels": [
         "renovate/infra-charts"
       ],

@@ -43,7 +43,7 @@ const (
 	rawChartVersion = "2.0.2"
 
 	// renovate: datasource=docker depName=nousresearch/hermes-agent
-	defaultImage = "nousresearch/hermes-agent:v2026.9.24"
+	defaultImage = "nousresearch/hermes-agent:v0.23.4"
 	// Use the upstream image venv instead of cloning Hermes into the PVC on
 	// every cold start. The init container below validates the required extras
 	// are present so image regressions fail before the gateway starts.
@@ -1036,6 +1036,13 @@ func generateValuesWithSignerAuth(namespace, hostname, dashboardHostname, agentB
                   value: /data/.hermes:/tmp
                 - name: HOME
                   value: /data/.hermes/home
+                # Up to v2026.9.x the image baked this; v0.2x images dropped it
+                # and default security.allow_lazy_installs to true, so every boot
+                # would fetch catalog "default" plugins (live remote catalog) and
+                # their Python deps into the PVC. Keep the sealed image venv the
+                # only code that runs.
+                - name: HERMES_DISABLE_LAZY_INSTALLS
+                  value: "1"
                 - name: API_SERVER_ENABLED
                   value: "true"
                 - name: API_SERVER_HOST
@@ -1119,6 +1126,8 @@ func generateValuesWithSignerAuth(namespace, hostname, dashboardHostname, agentB
                   value: /data/.hermes
                 - name: HOME
                   value: /data/.hermes/home
+                - name: HERMES_DISABLE_LAZY_INSTALLS
+                  value: "1"
                 - name: GATEWAY_HEALTH_URL
                   value: http://localhost:%d
                 - name: GATEWAY_HEALTH_TIMEOUT
@@ -1440,9 +1449,6 @@ func generateConfig(cfg *config.Config, primary string) ([]byte, error) {
 			"lifetime_seconds":              3700,
 			"docker_mount_cwd_to_workspace": false,
 		},
-		// Tirith blocks .dev seller URLs in pay-agent shell commands unless
-		// explicitly allowed. Stack-managed buyers need this for tunnel hosts.
-		"command_allowlist": []string{"tirith:lookalike_tld"},
 		"skills": map[string]any{
 			"external_dirs": []string{"/data/.hermes/" + obolSkillsDirName},
 		},
@@ -1472,16 +1478,36 @@ func mergePreservedHermesConfigKeys(cfg *config.Config, id string, generated []b
 		return generated, nil
 	}
 
-	gen["command_allowlist"] = mergeCommandAllowlist(
+	merged := mergeCommandAllowlist(
 		stringSliceFromConfig(gen["command_allowlist"]),
-		stringSliceFromConfig(exist["command_allowlist"]),
+		dropRetiredAllowlistEntries(stringSliceFromConfig(exist["command_allowlist"])),
 	)
+	if len(merged) > 0 {
+		gen["command_allowlist"] = merged
+	}
 
 	out, err := yaml.Marshal(gen)
 	if err != nil {
 		return nil, fmt.Errorf("marshal merged Hermes config: %w", err)
 	}
 	return out, nil
+}
+
+// retiredAllowlistEntries are command_allowlist entries obol itself used to
+// render. "tirith:lookalike_tld" let pay-agent shell commands reach .dev
+// seller URLs past the tirith scanner, which Hermes removed in v0.22.0
+// (security.tirith_* migrated away, nothing reads tirith rules), so the entry
+// is dead and is dropped on the next sync rather than carried forever.
+var retiredAllowlistEntries = map[string]struct{}{"tirith:lookalike_tld": {}}
+
+func dropRetiredAllowlistEntries(entries []string) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if _, retired := retiredAllowlistEntries[e]; !retired {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func mergeCommandAllowlist(generated, existing []string) []string {
