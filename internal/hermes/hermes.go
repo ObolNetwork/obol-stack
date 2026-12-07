@@ -1154,6 +1154,14 @@ func generateValuesWithSignerAuth(namespace, hostname, dashboardHostname, agentB
                     secretKeyRef:
                       name: hermes-api-server
                       key: API_SERVER_KEY
+                # The dashboard's gateway probe sends this as a bearer token
+                # to /health/detailed; without it the gateway logs a rejected
+                # key every ~10 s.
+                - name: API_SERVER_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: hermes-api-server
+                      key: API_SERVER_KEY
               readinessProbe:
                 httpGet:
                   path: /api/status

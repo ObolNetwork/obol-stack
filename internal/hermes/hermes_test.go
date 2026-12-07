@@ -936,3 +936,48 @@ func TestGenerateValuesWithSignerAuth_RendersSignerIsolationAndAuthSecret(t *tes
 		t.Fatal("hermes container missing REMOTE_SIGNER_TOKEN env")
 	}
 }
+
+// The dashboard's gateway probe authenticates /health/detailed with
+// API_SERVER_KEY; it must come from the Secret, never as a literal.
+func TestGenerateValues_DashboardHasAPIServerKeyFromSecret(t *testing.T) {
+	values := generateValues("hermes-obol-agent", "h.obol.stack", "d.obol.stack", "", "tok-literal", "m",
+		[]byte("model:\n  default: m\n"))
+
+	var doc struct {
+		Resources []map[string]any `yaml:"resources"`
+	}
+	if err := yaml.Unmarshal([]byte(values), &doc); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range doc.Resources {
+		if r["kind"] != "Deployment" {
+			continue
+		}
+		pod := r["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+		for _, c := range pod["containers"].([]any) {
+			cm := c.(map[string]any)
+			if cm["name"] != "hermes-dashboard" {
+				continue
+			}
+			env, _ := cm["env"].([]any)
+			for _, e := range env {
+				em := e.(map[string]any)
+				if em["name"] != "API_SERVER_KEY" {
+					continue
+				}
+				if _, literal := em["value"]; literal {
+					t.Fatal("dashboard API_SERVER_KEY is a literal value")
+				}
+				ref := em["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
+				if ref["name"] != "hermes-api-server" || ref["key"] != "API_SERVER_KEY" {
+					t.Fatalf("dashboard API_SERVER_KEY ref = %v", ref)
+				}
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("hermes-dashboard has no API_SERVER_KEY env")
+	}
+}
