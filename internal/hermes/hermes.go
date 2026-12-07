@@ -151,7 +151,7 @@ func Onboard(cfg *config.Config, opts OnboardOptions, u *ui.UI) error {
 			// stack up: the registration can be gone while the files are not
 			// (litellm-clients recreated, stack import).
 			if opts.Sync {
-				if err := registerLiteLLMClient(cfg, id, deploymentDir); err != nil {
+				if err := registerLiteLLMClient(cfg, id, deploymentDir, u); err != nil {
 					u.Warnf("Could not register the default Hermes agent's LiteLLM token: %v", err)
 					u.Dim("  Retry with: obol stack up")
 					return nil
@@ -291,7 +291,7 @@ func Sync(cfg *config.Config, id string, u *ui.UI) error {
 func RefreshIfChanged(cfg *config.Config, id string, u *ui.UI) error {
 	deploymentDir := DeploymentPath(cfg, id)
 	// Register before the re-render writes the token into the live config.
-	if err := registerLiteLLMClient(cfg, id, deploymentDir); err != nil {
+	if err := registerLiteLLMClient(cfg, id, deploymentDir, u); err != nil {
 		return fmt.Errorf("register LiteLLM token: %w", err)
 	}
 	before := renderedFilesDigest(deploymentDir)
@@ -337,7 +337,7 @@ func syncDeployment(cfg *config.Config, id string, u *ui.UI) error {
 	if _, err := os.Stat(filepath.Join(cfg.ConfigDir, "kubeconfig.yaml")); os.IsNotExist(err) {
 		return errors.New("cluster not running. Run 'obol stack up' first")
 	}
-	if err := registerLiteLLMClient(cfg, id, deploymentDir); err != nil {
+	if err := registerLiteLLMClient(cfg, id, deploymentDir, u); err != nil {
 		return fmt.Errorf("register LiteLLM token: %w", err)
 	}
 

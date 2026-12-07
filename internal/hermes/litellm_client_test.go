@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ObolNetwork/obol-stack/internal/agentruntime"
 	"github.com/ObolNetwork/obol-stack/internal/config"
@@ -87,7 +88,7 @@ func TestSetLiteLLMClientEntry_PatchesOnlyOwnKeyAsObol(t *testing.T) {
 	bin, patches := fakeKubectl(t, `{"data":{"agent-agent-x.json":"{}"}}`)
 	entry := `{"alias":"hermes-obol-agent"}`
 
-	if err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", &entry); err != nil {
+	if _, err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", &entry); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(patches)
@@ -110,14 +111,14 @@ func TestSetLiteLLMClientEntry_NoOpWhenCurrentAndRemoves(t *testing.T) {
 	current, _ := json.Marshal(map[string]any{"data": map[string]string{"hermes-obol-agent.json": entry}})
 	bin, patches := fakeKubectl(t, string(current))
 
-	if err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", &entry); err != nil {
+	if _, err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", &entry); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(patches); !os.IsNotExist(err) {
 		t.Fatal("patched an unchanged registration")
 	}
 
-	if err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", nil); err != nil {
+	if _, err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(patches)
@@ -129,10 +130,10 @@ func TestSetLiteLLMClientEntry_NoOpWhenCurrentAndRemoves(t *testing.T) {
 func TestSetLiteLLMClientEntry_MissingConfigMap(t *testing.T) {
 	bin, _ := fakeKubectl(t, "")
 	entry := "{}"
-	if err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", &entry); !errors.Is(err, errNoLiteLLMClients) {
+	if _, err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", &entry); !errors.Is(err, errNoLiteLLMClients) {
 		t.Fatalf("err = %v, want errNoLiteLLMClients", err)
 	}
-	if err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", nil); !errors.Is(err, errNoLiteLLMClients) {
+	if _, err := setLiteLLMClientEntry(bin, "kubeconfig", "hermes-obol-agent.json", nil); !errors.Is(err, errNoLiteLLMClients) {
 		t.Fatalf("removal err = %v", err)
 	}
 }
@@ -153,7 +154,7 @@ func TestRefreshIfChanged_RegistersTokenBeforeWritingConfig(t *testing.T) {
 	orig := registerLiteLLMClient
 	t.Cleanup(func() { registerLiteLLMClient = orig })
 	var registered []string
-	registerLiteLLMClient = func(_ *config.Config, gotID, dir string) error {
+	registerLiteLLMClient = func(_ *config.Config, gotID, dir string, _ *ui.UI) error {
 		registered = append(registered, gotID)
 		if _, err := ensureLiteLLMToken(dir); err != nil {
 			return err
@@ -173,5 +174,59 @@ func TestRefreshIfChanged_RegistersTokenBeforeWritingConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(deploymentDir, valuesFileName)); !os.IsNotExist(err) {
 		t.Fatal("values file written before the token was registered")
+	}
+}
+
+// fakeLiteLLMPods is a kubectl that annotates, lists two running litellm
+// pods, and makes their mounted entry match only from the third exec on.
+func fakeLiteLLMPods(t *testing.T, entry string) (bin, calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	count := filepath.Join(dir, "count")
+	want := filepath.Join(dir, "entry")
+	if err := os.WriteFile(want, []byte(entry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin = filepath.Join(dir, "kubectl")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + calls + "'\ncase \"$1\" in\n" +
+		"annotate) ;;\n" +
+		"get) printf 'litellm-a litellm-b' ;;\n" +
+		"exec) n=$(cat '" + count + "' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '" + count + "'\n" +
+		"  if [ $n -ge 3 ]; then cat '" + want + "'; else printf '{}'; fi ;;\n" +
+		"*) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return bin, calls
+}
+
+func TestWaitForLiteLLMClient_NudgesPodsAndWaitsForTheEntry(t *testing.T) {
+	entry := `{"alias":"hermes-obol-agent","token_sha256":"ab","models":[]}`
+	bin, calls := fakeLiteLLMPods(t, entry)
+
+	if err := waitForLiteLLMClient(bin, "kubeconfig", "hermes-obol-agent.json", entry, 30*time.Second); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	raw, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(raw)
+	if !strings.HasPrefix(log, "annotate pods -n llm -l app=litellm obol.org/litellm-clients=") {
+		t.Fatalf("first call is not the pod nudge:\n%s", log)
+	}
+	if !strings.Contains(log, "exec -n llm litellm-b -c litellm -- python3") {
+		t.Fatalf("did not check every pod:\n%s", log)
+	}
+	if strings.Contains(log, "token") && strings.Contains(log, "sk-") {
+		t.Fatalf("a token reached a command line:\n%s", log)
+	}
+}
+
+func TestWaitForLiteLLMClient_TimesOut(t *testing.T) {
+	bin, _ := fakeLiteLLMPods(t, `{"never":"matches"}`)
+	if err := waitForLiteLLMClient(bin, "kubeconfig", "k.json", `{"other":1}`, 0); err == nil {
+		t.Fatal("want a timeout error")
 	}
 }

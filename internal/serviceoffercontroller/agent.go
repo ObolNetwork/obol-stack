@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -191,7 +192,16 @@ func (c *Controller) reconcileAgent(ctx context.Context, key string) error {
 	}
 	status.PinnedModel = model
 
-	if err := c.provisionAgent(ctx, agent, &status); err != nil {
+	if err := c.provisionAgent(ctx, agent, &status); errors.Is(err, errLiteLLMKeyPending) {
+		setAgentCondition(&status, agentConditionProvisioned, "False", "WaitingForLLMKey", "Waiting for LiteLLM to accept the agent's key")
+		setAgentCondition(&status, agentConditionReady, "False", "WaitingForLLMKey", "Waiting for LiteLLM to accept the agent's key")
+		status.Phase = monetizeapi.AgentPhaseProvisioning
+		if err := c.updateAgentStatus(ctx, raw, status); err != nil {
+			return err
+		}
+		c.requeueAgentAfter(key, agentReadinessRequeueDelay)
+		return nil
+	} else if err != nil {
 		setAgentCondition(&status, agentConditionProvisioned, "False", "ProvisionError", truncateMessage(err.Error()))
 		setAgentCondition(&status, agentConditionReady, "False", "ProvisionError", truncateMessage(err.Error()))
 		status.Phase = monetizeapi.AgentPhaseProvisioning
@@ -346,6 +356,12 @@ func (c *Controller) provisionAgent(ctx context.Context, agent *monetizeapi.Agen
 		// Surfaced via status; typically llm/litellm-clients not created
 		// yet (base chart older than the controller, early stack up).
 		return err
+	}
+	// Render the token into the agent's config only once LiteLLM accepts
+	// it. Until then a running agent keeps its current config, and a new
+	// one waits instead of starting with 401s.
+	if litellmKey != "" && !c.liteLLMAcceptsToken(ctx, litellmKey) {
+		return errLiteLLMKeyPending
 	}
 
 	manifests, err := agentManifests(agent, litellmKey, apiKey)

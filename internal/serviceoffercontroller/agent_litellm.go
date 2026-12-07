@@ -6,7 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 
 	"github.com/ObolNetwork/obol-stack/internal/monetizeapi"
 	corev1 "k8s.io/api/core/v1"
@@ -189,4 +192,30 @@ func secretValue(secret *unstructured.Unstructured, key string) string {
 		return ""
 	}
 	return string(decoded)
+}
+
+// errLiteLLMKeyPending: the agent's LiteLLM token is registered but LiteLLM
+// does not accept it yet (the litellm-clients ConfigMap volume refreshes on
+// kubelet's sync loop, up to a minute or so). reconcileAgent requeues
+// instead of rendering a config Hermes would only get 401s with.
+var errLiteLLMKeyPending = errors.New("waiting for LiteLLM to accept the agent's key")
+
+// liteLLMAcceptsToken asks LiteLLM whether token authenticates
+// (GET /v1/models, which the custom_auth hook allows for client tokens).
+func (c *Controller) liteLLMAcceptsToken(ctx context.Context, token string) bool {
+	if c.httpClient == nil {
+		return true // unit tests without an HTTP seam
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.litellmBaseURL("llm")+"/v1/models", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
