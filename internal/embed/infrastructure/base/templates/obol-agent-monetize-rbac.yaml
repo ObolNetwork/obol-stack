@@ -25,7 +25,7 @@ metadata:
 # Deliberately EXCLUDES:
 #   - secrets: wallet keystores, API keys, tunnel tokens. Never readable.
 #   - configmaps: several stack ConfigMaps carry credentials (litellm-config
-#     custom-endpoint api_key, hermes-config LiteLLM master key, erpc-config
+#     custom-endpoint api_key, sub-agent hermes-config LiteLLM tokens, erpc-config
 #     upstream URLs with basic auth / paid RPC keys, x402-buyer-auths pre-signed
 #     payment vouchers, dv-pod `prometheus` remote-write token). ConfigMap read
 #     is granted per namespace instead (network templates' agent-rbac.yaml; a

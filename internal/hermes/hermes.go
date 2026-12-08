@@ -18,7 +18,6 @@ import (
 	"github.com/ObolNetwork/obol-stack/internal/agentruntime"
 	"github.com/ObolNetwork/obol-stack/internal/agentskills"
 	"github.com/ObolNetwork/obol-stack/internal/config"
-	stackdefaults "github.com/ObolNetwork/obol-stack/internal/defaults"
 	"github.com/ObolNetwork/obol-stack/internal/dns"
 	"github.com/ObolNetwork/obol-stack/internal/fsutil"
 	"github.com/ObolNetwork/obol-stack/internal/helmcmd"
@@ -147,6 +146,17 @@ func Onboard(cfg *config.Config, opts OnboardOptions, u *ui.UI) error {
 			// Always re-render: template/image-pin changes in a newer CLI must
 			// reach an existing install. Only sync when the rendered files
 			// changed or the release is missing, so a warm `stack up` stays fast.
+			// Register the LiteLLM token before the re-render writes it into
+			// the live config (see syncDeployment). Re-asserted on every
+			// stack up: the registration can be gone while the files are not
+			// (litellm-clients recreated, stack import).
+			if opts.Sync {
+				if err := registerLiteLLMClient(cfg, id, deploymentDir, u); err != nil {
+					u.Warnf("Could not register the default Hermes agent's LiteLLM token: %v", err)
+					u.Dim("  Retry with: obol stack up")
+					return nil
+				}
+			}
 			before := renderedFilesDigest(deploymentDir)
 			renderErr := writeDeploymentFiles(cfg, id, deploymentDir, currentAgentBaseURL(deploymentDir), u)
 			if !opts.Sync {
@@ -273,6 +283,28 @@ func Sync(cfg *config.Config, id string, u *ui.UI) error {
 	return nil
 }
 
+// RefreshIfChanged re-renders an installed instance's deployment files and
+// syncs it only when they changed (e.g. a newer CLI's templates, or its own
+// LiteLLM token replacing the master key); otherwise it just re-asserts the
+// instance's LiteLLM token registration (always re-asserted first). Used by the stack-up replay for
+// instances whose release is already deployed.
+func RefreshIfChanged(cfg *config.Config, id string, u *ui.UI) error {
+	deploymentDir := DeploymentPath(cfg, id)
+	// Register before the re-render writes the token into the live config.
+	if err := registerLiteLLMClient(cfg, id, deploymentDir, u); err != nil {
+		return fmt.Errorf("register LiteLLM token: %w", err)
+	}
+	before := renderedFilesDigest(deploymentDir)
+	if err := writeDeploymentFiles(cfg, id, deploymentDir, currentAgentBaseURL(deploymentDir), u); err != nil {
+		return err
+	}
+	if renderedFilesDigest(deploymentDir) != before {
+		u.Infof("hermes/%s deployment files changed, re-syncing...", id)
+		return syncModels(cfg, id, u)
+	}
+	return nil
+}
+
 // syncModels re-syncs an existing deployment after a model change. It skips
 // Sync's install banner: the agent is already installed and reachable.
 func syncModels(cfg *config.Config, id string, u *ui.UI) error {
@@ -296,6 +328,17 @@ func syncDeployment(cfg *config.Config, id string, u *ui.UI) error {
 		ID:      id,
 	})); err != nil {
 		u.Warnf("Could not update /etc/hosts for Hermes hostnames: %v", err)
+	}
+
+	// Register the agent's LiteLLM token before any file carrying it is
+	// written: writeDeploymentFiles also updates the live config.yaml on
+	// the agent's PVC, which Hermes re-reads. On an older cluster this
+	// fails and the running agent keeps its current config.
+	if _, err := os.Stat(filepath.Join(cfg.ConfigDir, "kubeconfig.yaml")); os.IsNotExist(err) {
+		return errors.New("cluster not running. Run 'obol stack up' first")
+	}
+	if err := registerLiteLLMClient(cfg, id, deploymentDir, u); err != nil {
+		return fmt.Errorf("register LiteLLM token: %w", err)
 	}
 
 	if err := writeDeploymentFiles(cfg, id, deploymentDir, currentAgentBaseURL(deploymentDir), u); err != nil {
@@ -408,6 +451,11 @@ func Delete(cfg *config.Config, id string, force bool, u *ui.UI) error {
 	}
 
 	if namespaceExists {
+		// Revoke the agent's LiteLLM token.
+		if err := unregisterLiteLLMClient(cfg, id); err != nil {
+			u.Warnf("Could not remove the agent's LiteLLM token registration: %v", err)
+		}
+
 		helmfilePath := filepath.Join(deploymentDir, helmfileFileName)
 		helmfileBinary := cfg.ToolPath("helmfile")
 		if _, err := os.Stat(helmfilePath); err == nil {
@@ -734,11 +782,15 @@ func writeDeploymentFiles(cfg *config.Config, id, deploymentDir, agentBaseURL st
 	if err != nil {
 		return err
 	}
+	litellmToken, err := ensureLiteLLMToken(deploymentDir)
+	if err != nil {
+		return err
+	}
 
 	namespace := agentruntime.Namespace(agentruntime.Hermes, id)
 	hostname := agentruntime.Hostname(agentruntime.Hermes, id)
 	dashboardHost := dashboardHostname(id)
-	configData, err := generateConfig(cfg, primary)
+	configData, err := generateConfig(primary, litellmToken)
 	if err != nil {
 		return err
 	}
@@ -1421,12 +1473,14 @@ func configuredModels(cfg *config.Config, u *ui.UI) ([]string, string, error) {
 	return names, primary, nil
 }
 
-func generateConfig(cfg *config.Config, primary string) ([]byte, error) {
+// generateConfig renders the Hermes config. litellmToken is the instance's
+// own LiteLLM token (ensureLiteLLMToken), never the master key.
+func generateConfig(primary, litellmToken string) ([]byte, error) {
 	model := map[string]any{
 		"default":  primary,
 		"provider": "custom",
 		"base_url": "http://litellm.llm.svc.cluster.local:4000/v1",
-		"api_key":  litellmMasterKey(cfg),
+		"api_key":  litellmToken,
 	}
 	// Hermes cannot discover the real context window through LiteLLM (its
 	// /models response strips max_model_len) and falls back to assuming
@@ -1726,10 +1780,6 @@ func refreshHelmRepos(cfg *config.Config) error {
 	}
 
 	return nil
-}
-
-func litellmMasterKey(cfg *config.Config) string {
-	return stackdefaults.LiteLLMMasterKey(cfg, "")
 }
 
 // rankModels delegates to model.Rank, which preserves configured LiteLLM model

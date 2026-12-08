@@ -260,10 +260,11 @@ func ApplyUpgrades(cfg *config.Config, u *ui.UI, opts UpgradeOptions) error {
 	}
 
 	// The base chart keeps the live LiteLLM config.yaml, so stacks older
-	// than the Prometheus settings only gain them here (as in `stack up`).
+	// than the Prometheus and per-caller key settings only gain them here
+	// (as in `stack up`).
 	if syncsBaseRelease(selectors) {
-		if _, err := model.EnsureLiveLiteLLMObservability(cfg, u); err != nil {
-			u.Warnf("LiteLLM metrics stay off: could not add the Prometheus settings to its config: %v", err)
+		if _, err := model.EnsureLiveLiteLLMSettings(cfg, u); err != nil {
+			u.Warnf("Could not update the LiteLLM config (metrics, per-caller keys): %v", err)
 			u.Dim("  Retry with: obol stack up")
 		}
 	}

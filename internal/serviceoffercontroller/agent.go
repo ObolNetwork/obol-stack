@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -191,7 +192,16 @@ func (c *Controller) reconcileAgent(ctx context.Context, key string) error {
 	}
 	status.PinnedModel = model
 
-	if err := c.provisionAgent(ctx, agent, &status); err != nil {
+	if err := c.provisionAgent(ctx, agent, &status); errors.Is(err, errLiteLLMKeyPending) {
+		setAgentCondition(&status, agentConditionProvisioned, "False", "WaitingForLLMKey", "Waiting for LiteLLM to accept the agent's key")
+		setAgentCondition(&status, agentConditionReady, "False", "WaitingForLLMKey", "Waiting for LiteLLM to accept the agent's key")
+		status.Phase = monetizeapi.AgentPhaseProvisioning
+		if err := c.updateAgentStatus(ctx, raw, status); err != nil {
+			return err
+		}
+		c.requeueAgentAfter(key, agentReadinessRequeueDelay)
+		return nil
+	} else if err != nil {
 		setAgentCondition(&status, agentConditionProvisioned, "False", "ProvisionError", truncateMessage(err.Error()))
 		setAgentCondition(&status, agentConditionReady, "False", "ProvisionError", truncateMessage(err.Error()))
 		status.Phase = monetizeapi.AgentPhaseProvisioning
@@ -325,8 +335,9 @@ func (c *Controller) updateAgentStatus(ctx context.Context, raw *unstructured.Un
 
 // provisionAgent applies the K8s primitives that back an Agent. It
 // preserves an existing API server token (so probe credentials don't
-// rotate on every reconcile) and pulls the LiteLLM master key from the
-// shared cluster Secret so sub-agents can route inference. Resources
+// rotate on every reconcile) and gives the agent its own LiteLLM token,
+// limited to its pinned model (ensureLiteLLMClient), never the master
+// key. Resources
 // are server-side-applied with the controller's field manager so
 // repeated reconciles converge instead of fighting each other.
 //
@@ -340,12 +351,17 @@ func (c *Controller) provisionAgent(ctx context.Context, agent *monetizeapi.Agen
 		return fmt.Errorf("ensure API key: %w", err)
 	}
 
-	litellmKey, err := c.readLiteLLMMasterKey(ctx)
+	litellmKey, err := c.ensureLiteLLMClient(ctx, agent)
 	if err != nil {
-		// Surface the cause via status — typical reasons are litellm-secrets
-		// not yet provisioned (early in `obol stack up`) or an unexpected
-		// schema change.
-		return fmt.Errorf("read litellm master key: %w", err)
+		// Surfaced via status; typically llm/litellm-clients not created
+		// yet (base chart older than the controller, early stack up).
+		return err
+	}
+	// Render the token into the agent's config only once LiteLLM accepts
+	// it. Until then a running agent keeps its current config, and a new
+	// one waits instead of starting with 401s.
+	if litellmKey != "" && !c.liteLLMAcceptsToken(ctx, litellmKey) {
+		return errLiteLLMKeyPending
 	}
 
 	manifests, err := agentManifests(agent, litellmKey, apiKey)
@@ -499,8 +515,13 @@ func (c *Controller) tearDownAgent(ctx context.Context, agent *monetizeapi.Agent
 		{"ConfigMap/hermes-config", dynNs(c.configMaps), hermesConfigMap},
 		{"PVC/hermes-data", dynNs(c.client.Resource(monetizeapi.PVCGVR)), hermesDataPVC},
 		{"Secret/hermes-api-server", dynNs(c.client.Resource(monetizeapi.SecretGVR)), hermesAPISecret},
+		{"Secret/litellm-client", dynNs(c.client.Resource(monetizeapi.SecretGVR)), litellmClientSecret},
 		{"Secret/remote-signer-keystore", dynNs(c.client.Resource(monetizeapi.SecretGVR)), remoteSignerSecretName},
 		{"ServiceAccount/hermes", dynNs(c.client.Resource(monetizeapi.ServiceAccountGVR)), hermesServiceName},
+	}
+	// Revoke the agent's LiteLLM token before its Secret goes.
+	if err := c.unregisterLiteLLMClient(ctx, agent.Namespace); err != nil {
+		return fmt.Errorf("unregister LiteLLM client: %w", err)
 	}
 	for _, s := range steps {
 		if err := c.deleteAgentChild(ctx, agent, s.label, s.resource, s.name); err != nil {
@@ -587,7 +608,8 @@ func (c *Controller) applyAgentObject(ctx context.Context, resource dynamic.Reso
 //   - Namespace: Update would require broader RBAC than we want.
 //   - PersistentVolumeClaim: immutable spec fields reject a wholesale Update.
 //   - Secret: the controller never mutates an agent Secret in place — the API
-//     token is preserved across reconciles, not rotated (see ensureAgentAPIKey),
+//     token is preserved across reconciles, not rotated (see ensureAgentAPIKey;
+//     the LiteLLM client token likewise, see ensureLiteLLMClientToken),
 //     and the wallet keystore is minted once and never reshaped (see
 //     ensureSignerKeystore). Treating Secrets as create-only lets the
 //     ClusterRole drop the `update`/`patch` verbs, shrinking the Secret write
@@ -657,28 +679,6 @@ func (c *Controller) ensureAgentAPIKey(ctx context.Context, agent *monetizeapi.A
 	// rather than re-applying garbage. Old key remains until apply
 	// overwrites it.
 	return generateAPIKey()
-}
-
-// readLiteLLMMasterKey pulls LITELLM_MASTER_KEY out of the cluster's
-// shared litellm-secrets Secret. RBAC for this read is already granted
-// (it's the same Secret used by the existing controller paths).
-func (c *Controller) readLiteLLMMasterKey(ctx context.Context) (string, error) {
-	secret, err := c.client.Resource(monetizeapi.SecretGVR).Namespace("llm").Get(ctx, "litellm-secrets", metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	encoded, found, err := unstructured.NestedString(secret.Object, "data", "LITELLM_MASTER_KEY")
-	if err != nil {
-		return "", err
-	}
-	if !found || encoded == "" {
-		return "", fmt.Errorf("litellm-secrets does not carry LITELLM_MASTER_KEY")
-	}
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return "", fmt.Errorf("decode LITELLM_MASTER_KEY: %w", err)
-	}
-	return string(decoded), nil
 }
 
 // isAgentDeploymentReady reports whether the Hermes Deployment in the

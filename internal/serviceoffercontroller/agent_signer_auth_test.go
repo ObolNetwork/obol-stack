@@ -15,7 +15,7 @@ import (
 // first boot (once the signer image pin supports it).
 func TestEnsureAgentWallet_FreshSecretCarriesAuthToken(t *testing.T) {
 	agent := agentWithWallet(t, "quant", "agent-quant", true)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	if _, err := c.ensureAgentWallet(context.Background(), agent); err != nil {
 		t.Fatalf("ensureAgentWallet: %v", err)
@@ -41,7 +41,7 @@ func TestEnsureAgentWallet_BackfillsAuthTokenWithoutTouchingKeyMaterial(t *testi
 	unstructured.RemoveNestedField(preAuth.Object, "data", remoteSignerAuthTokenKey)
 	ensureRemoteSignerSecretLabels(preAuth, agent.Name)
 	want := remoteSignerSecretData(t, preAuth)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"), preAuth)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), preAuth)
 
 	if _, err := c.ensureAgentWallet(context.Background(), agent); err != nil {
 		t.Fatalf("ensureAgentWallet: %v", err)

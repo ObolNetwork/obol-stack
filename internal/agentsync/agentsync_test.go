@@ -45,8 +45,16 @@ func TestSyncInstances_OnlyMissingSkipsDeployed(t *testing.T) {
 		}
 	}
 
-	origSync, origHealth := syncFns, releaseHealthFn
-	t.Cleanup(func() { syncFns, releaseHealthFn = origSync, origHealth })
+	origSync, origRefresh, origHealth := syncFns, refreshFns, releaseHealthFn
+	t.Cleanup(func() { syncFns, refreshFns, releaseHealthFn = origSync, origRefresh, origHealth })
+
+	var refreshed []string
+	refreshFns = map[agentruntime.Runtime]func(*config.Config, string, *ui.UI) error{
+		agentruntime.Hermes: func(_ *config.Config, id string, _ *ui.UI) error {
+			refreshed = append(refreshed, "hermes/"+id)
+			return nil
+		},
+	}
 
 	var synced []string
 	rec := func(rt agentruntime.Runtime) func(*config.Config, string, *ui.UI) error {
@@ -74,7 +82,11 @@ func TestSyncInstances_OnlyMissingSkipsDeployed(t *testing.T) {
 	}
 
 	if want := []string{"hermes/broken", "hermes/quant"}; !reflect.DeepEqual(synced, want) {
-		t.Fatalf("synced = %v, want %v (deployed default instance must be skipped)", synced, want)
+		t.Fatalf("synced = %v, want %v (deployed default instance must not be fully synced)", synced, want)
+	}
+	// A deployed instance is only refreshed (re-render, sync if changed).
+	if want := []string{"hermes/obol-agent"}; !reflect.DeepEqual(refreshed, want) {
+		t.Fatalf("refreshed = %v, want %v", refreshed, want)
 	}
 
 	synced = nil

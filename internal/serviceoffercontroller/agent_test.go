@@ -116,7 +116,7 @@ func TestReconcileAgent_Skeleton_SetsProvisioningPhase(t *testing.T) {
 			Wallet:  monetizeapi.AgentWallet{Create: true},
 		},
 	}
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	// Two-pass: finalizer first, then provisioning + status.
 	if err := c.reconcileAgent(context.Background(), "agent-quant/quant"); err != nil {
@@ -161,7 +161,7 @@ func TestReconcileAgent_HappyPath_ProvisionsAndPins(t *testing.T) {
 			Skills:  []string{"addresses"},
 		},
 	}
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "test-master-key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	// First reconcile: pins the finalizer and re-queues. Mirrors the
 	// existing serviceoffer reconciler's two-pass admission flow.
@@ -230,7 +230,7 @@ func TestReconcileAgent_WaitingForDeploymentRequeues(t *testing.T) {
 			Skills:  []string{"addresses"},
 		},
 	}
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "test-master-key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	if err := c.reconcileAgent(context.Background(), "agent-quant/quant"); err != nil {
 		t.Fatalf("reconcileAgent (finalizer): %v", err)
@@ -313,7 +313,7 @@ func TestReconcileAgent_InvalidSpec_FailsAndExplains(t *testing.T) {
 func TestReconcileAgent_DeletionTriggersTeardown(t *testing.T) {
 	// Provision an agent first so there's something to tear down.
 	agent := agentWithWallet(t, "doomed", "agent-doomed", true)
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"))
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t))
 
 	for i := 0; i < 2; i++ {
 		if err := c.reconcileAgent(context.Background(), "agent-doomed/doomed"); err != nil {
@@ -371,7 +371,7 @@ func TestTearDownAgent_SkipsUnownedFixedNameChildren(t *testing.T) {
 	agent := agentWithWallet(t, "doomed", "agent-doomed", true)
 	unowned := buildAgentAPISecret(agent, "secret")
 	unowned.SetLabels(map[string]string{"app.kubernetes.io/name": hermesServiceName})
-	c := newProvisioningTestController(t, agent, litellmSecretObject(t, "key"), unowned)
+	c := newProvisioningTestController(t, agent, litellmClientsObject(t), unowned)
 
 	if err := c.tearDownAgent(context.Background(), agent); err != nil {
 		t.Fatalf("tearDownAgent: %v", err)
@@ -443,23 +443,37 @@ func newProvisioningTestController(t *testing.T, agent *monetizeapi.Agent, seedO
 	}
 }
 
-// litellmSecretObject builds the cluster's litellm-secrets Secret so
-// reconcileAgent's LiteLLM-master-key read path returns a usable value.
-// The fake dynamic client requires base64-encoded data exactly like the
-// real apiserver returns, so we encode here.
-func litellmSecretObject(t *testing.T, masterKey string) *unstructured.Unstructured {
+// litellmClientsObject builds the base chart's llm/litellm-clients
+// ConfigMap (no data) that sub-agent token registrations patch.
+func litellmClientsObject(t *testing.T) *unstructured.Unstructured {
 	t.Helper()
-	encoded := base64.StdEncoding.EncodeToString([]byte(masterKey))
+	u := &unstructured.Unstructured{}
+	u.SetUnstructuredContent(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      litellmClientsConfigMap,
+			"namespace": litellmNamespace,
+		},
+	})
+	return u
+}
+
+// litellmClientSecretObject seeds an agent's existing LiteLLM token. The
+// fake dynamic client needs base64 data exactly like the apiserver returns.
+func litellmClientSecretObject(t *testing.T, agent *monetizeapi.Agent, token string) *unstructured.Unstructured {
+	t.Helper()
 	u := &unstructured.Unstructured{}
 	u.SetUnstructuredContent(map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
 		"metadata": map[string]any{
-			"name":      "litellm-secrets",
-			"namespace": "llm",
+			"name":      litellmClientSecret,
+			"namespace": agent.Namespace,
+			"labels":    asAnyMap(agentLabels(agent.Name)),
 		},
 		"data": map[string]any{
-			"LITELLM_MASTER_KEY": encoded,
+			litellmClientTokenKey: base64.StdEncoding.EncodeToString([]byte(token)),
 		},
 	})
 	return u

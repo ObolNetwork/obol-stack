@@ -21,10 +21,11 @@ import (
 
 // Options controls SyncInstances.
 type Options struct {
-	// OnlyMissing skips instances whose namespace already holds deployed
-	// helm releases. `helmfile sync` per agent costs a repo refresh plus a
-	// chart render and upgrade (tens of seconds), so the stack-up replay only
-	// pays it when the cluster actually lost the release.
+	// OnlyMissing fully syncs only instances whose helm release is missing
+	// or failed. `helmfile sync` per agent costs a repo refresh plus a chart
+	// render and upgrade (tens of seconds), so for deployed instances the
+	// stack-up replay only re-renders and syncs when the files changed
+	// (hermes.RefreshIfChanged: new templates, LiteLLM token).
 	OnlyMissing bool
 }
 
@@ -32,6 +33,9 @@ type Options struct {
 var (
 	syncFns = map[agentruntime.Runtime]func(*config.Config, string, *ui.UI) error{
 		agentruntime.Hermes: hermes.Sync,
+	}
+	refreshFns = map[agentruntime.Runtime]func(*config.Config, string, *ui.UI) error{
+		agentruntime.Hermes: hermes.RefreshIfChanged,
 	}
 	releaseHealthFn = func(cfg *config.Config, namespace string) (helmcmd.ReleaseHealth, error) {
 		return helmcmd.NamespaceReleaseHealth(cfg.ToolPath("helm"), filepath.Join(cfg.ConfigDir, "kubeconfig.yaml"), namespace)
@@ -70,6 +74,10 @@ func SyncInstances(cfg *config.Config, u *ui.UI, opts Options) error {
 					continue
 				}
 				if health == helmcmd.ReleasesDeployed {
+					if err := refreshFns[runtime](cfg, id, u); err != nil {
+						u.Warnf("%s refresh %s failed (run 'obol agent sync %s' manually): %v", runtime, id, id, err)
+						errs = append(errs, fmt.Errorf("%s/%s: %w", runtime, id, err))
+					}
 					continue
 				}
 				u.Infof("Re-deploying %s instance %s (release %s)...", runtime, id, health)

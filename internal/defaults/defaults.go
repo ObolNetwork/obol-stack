@@ -132,6 +132,32 @@ func EnsureLiteLLMMasterKeyFor(cfg *config.Config, stackID string, adoptLegacy b
 	return key, nil
 }
 
+// RotateLegacyLiteLLMMasterKey replaces the pre-v0.19 master key
+// "sk-obol-<stackID>", which anyone can derive from the stack's public petname,
+// with a random one in cfg.ConfigDir/.litellm-master-key. Reports whether it
+// rotated. Call it before RefreshInfrastructure: the render stamp hashes the
+// key, so the new key reaches litellm-secrets (Reloader rolls LiteLLM) on the
+// same `obol stack up`. Every other holder reads litellm-secrets live (obol
+// CLI, serviceoffer-controller, x402-verifier) or no longer holds the master
+// key at all (agents use per-caller LiteLLM tokens), so nothing else needs a
+// manual step.
+func RotateLegacyLiteLLMMasterKey(cfg *config.Config, stackID string) (bool, error) {
+	if cfg == nil || cfg.ConfigDir == "" || stackID == "" {
+		return false, nil
+	}
+	if LiteLLMMasterKey(cfg, stackID) != "sk-obol-"+stackID {
+		return false, nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return false, fmt.Errorf("generate LiteLLM master key: %w", err)
+	}
+	if err := fsutil.WriteSecret(filepath.Join(cfg.ConfigDir, litellmMasterKeyFile), []byte("sk-obol-"+hex.EncodeToString(buf)+"\n")); err != nil {
+		return false, fmt.Errorf("write LiteLLM master key: %w", err)
+	}
+	return true, nil
+}
+
 // SetLiteLLMMasterKey records key as the stack's LiteLLM master key, for when
 // the in-cluster litellm-secrets is restored from an archive. Reports whether
 // the recorded key changed.

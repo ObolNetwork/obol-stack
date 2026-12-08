@@ -103,6 +103,13 @@ data:
           api_key: "unused"
     general_settings:
       master_key: os.environ/LITELLM_MASTER_KEY
+      # Per-caller keys (files/obol_auth.py, ConfigMap litellm-auth below):
+      # the master key stays admin, agents use their own tokens. Must match
+      # model.LiteLLMAuthSettings(), which adds the same keys to existing
+      # stacks' configs on `obol stack up` / `obol upgrade`
+      # (TestLLMTemplateAuthSettingsMatchGo).
+      custom_auth: obol_auth.user_api_key_auth
+      custom_auth_run_common_checks: true
     litellm_settings:
       cache: false
       drop_params: true
@@ -118,8 +125,10 @@ data:
       require_auth_for_metrics_endpoint: false
       prometheus_latency_buckets: [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600]
       # Only these metrics are registered, with per-key/user/team labels
-      # dropped. include_labels must exist on the metric in every LiteLLM
-      # version we ship, or the callback refuses to start.
+      # dropped except api_key_alias on tokens and requests (one value per
+      # agent: its litellm-clients alias). include_labels must exist on the
+      # metric in every LiteLLM version we ship, or the callback refuses to
+      # start.
       prometheus_metrics_config:
         - group: obol-latency
           metrics:
@@ -131,12 +140,12 @@ data:
           metrics:
             - litellm_input_tokens_metric
             - litellm_output_tokens_metric
-          include_labels: [model, requested_model, model_id]
+          include_labels: [model, requested_model, model_id, api_key_alias]
         - group: obol-deployment-requests
           metrics:
             - litellm_deployment_total_requests
             - litellm_deployment_success_responses
-          include_labels: [requested_model, litellm_model_name, model_id, api_base, api_provider]
+          include_labels: [requested_model, litellm_model_name, model_id, api_base, api_provider, api_key_alias]
         - group: obol-deployment-failures
           metrics:
             - litellm_deployment_failure_responses
@@ -153,6 +162,36 @@ data:
             - litellm_proxy_failed_requests_metric
           include_labels: [requested_model, exception_status, exception_class, route]
 {{- end }}
+
+---
+# custom_auth hook (general_settings.custom_auth above). The source of truth
+# is base/files/obol_auth.py; the init container copies it next to
+# config.yaml, where LiteLLM resolves `obol_auth.user_api_key_auth`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-auth
+  namespace: llm
+data:
+  obol_auth.py: |
+{{ .Files.Get "files/obol_auth.py" | indent 4 }}
+
+---
+# Per-caller LiteLLM tokens, one data key per caller:
+#   agent-<namespace>.json  sub-agents, written by the serviceoffer-controller
+#   hermes-<id>.json        host-managed Hermes agents, written by the obol CLI
+# each {"alias", "token_sha256", "models"} (models [] = every model). Writers
+# JSON-merge-patch only their own key. The chart renders NO data field and
+# keeps the object on uninstall, so Helm never owns or prunes those keys.
+# Mounted live (not copied) into the litellm container; the hook re-reads it
+# when the volume updates.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-clients
+  namespace: llm
+  annotations:
+    helm.sh/resource-policy: keep
 
 ---
 # Buyer ConfigMaps — the serviceoffer-controller writes one <upstreamKey>.json
@@ -261,6 +300,8 @@ spec:
         #   pod replacement. With RollingUpdate maxUnavailable:0 below this
         #   is a gapless surge, not an outage.
         secret.reloader.stakater.com/reload: "litellm-secrets"
+        # The hook is copied at pod start, so a new hook needs a new pod.
+        checksum/litellm-auth: '{{ .Files.Get "files/obol_auth.py" | sha256sum }}'
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
@@ -278,7 +319,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: prepare-litellm-config
-          image: ghcr.io/obolnetwork/litellm:sha-7e1e353@sha256:cc12fd18c31c60d1b4fa46d106c67daaafd721420c034549439ce2fd02df141e
+          image: ghcr.io/obolnetwork/litellm:sha-7b94eda@sha256:adc61694347d0f3194386150079baef5af33e062e3c66ff3da8da7f39c8de7f1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -290,8 +331,10 @@ spec:
             - -c
           args:
             - |
-              with open("/config-src/config.yaml", "rb") as src, open("/config/config.yaml", "wb") as dst:
-                  dst.write(src.read())
+              for src, dst in (("/config-src/config.yaml", "/config/config.yaml"),
+                               ("/auth-src/obol_auth.py", "/config/obol_auth.py")):
+                  with open(src, "rb") as s, open(dst, "wb") as d:
+                      d.write(s.read())
           resources:
             requests:
               memory: 32Mi
@@ -301,6 +344,9 @@ spec:
             - name: litellm-config-source
               mountPath: /config-src
               readOnly: true
+            - name: litellm-auth
+              mountPath: /auth-src
+              readOnly: true
             - name: litellm-config-work
               mountPath: /config
       containers:
@@ -309,7 +355,7 @@ spec:
           # No Postgres required — /model/new and /model/delete work via
           # in-memory router + config.yaml persistence.
           # Source: https://github.com/ObolNetwork/litellm
-          image: ghcr.io/obolnetwork/litellm:sha-7e1e353@sha256:cc12fd18c31c60d1b4fa46d106c67daaafd721420c034549439ce2fd02df141e
+          image: ghcr.io/obolnetwork/litellm:sha-7b94eda@sha256:adc61694347d0f3194386150079baef5af33e062e3c66ff3da8da7f39c8de7f1
           imagePullPolicy: IfNotPresent
           # PSS Restricted: drop all caps, no privilege escalation, RO rootfs.
           # Python writes are funneled to the emptyDir mounts below.
@@ -343,9 +389,16 @@ spec:
               value: /home/litellm/.cache
             - name: HF_HOME
               value: /home/litellm/.cache/huggingface
+            - name: OBOL_LITELLM_CLIENTS_DIR
+              value: /etc/litellm-clients
           volumeMounts:
             - name: litellm-config-work
               mountPath: /etc/litellm
+            # Live ConfigMap mount (never copied): token registrations
+            # reach the running hook within the kubelet sync period.
+            - name: litellm-clients
+              mountPath: /etc/litellm-clients
+              readOnly: true
             - name: litellm-tmp
               mountPath: /tmp
             - name: litellm-home
@@ -388,6 +441,18 @@ spec:
             items:
               - key: config.yaml
                 path: config.yaml
+        - name: litellm-auth
+          configMap:
+            name: litellm-auth
+            items:
+              - key: obol_auth.py
+                path: obol_auth.py
+        - name: litellm-clients
+          configMap:
+            name: litellm-clients
+            # Absent until the base chart creates it; the hook then knows
+            # only the master key.
+            optional: true
         # Runtime copy of litellm-config. ConfigMap volumes are read-only, but
         # LiteLLM's config-backed /model/new path persists to config.yaml after
         # updating the live router. Keep the source ConfigMap immutable and give

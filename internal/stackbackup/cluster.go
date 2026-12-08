@@ -11,6 +11,7 @@ import (
 	stackdefaults "github.com/ObolNetwork/obol-stack/internal/defaults"
 	"github.com/ObolNetwork/obol-stack/internal/fsutil"
 	"github.com/ObolNetwork/obol-stack/internal/kubectl"
+	"github.com/ObolNetwork/obol-stack/internal/model"
 	"github.com/ObolNetwork/obol-stack/internal/ui"
 )
 
@@ -159,11 +160,24 @@ func applyCluster(cfg *config.Config, srcDir string, u *ui.UI) {
 			continue
 		}
 		u.Detail("Applied", file)
-		if file == "litellm-secrets.json" {
+		switch file {
+		case "litellm-config.json":
+			// An archive from before per-caller keys carries a config.yaml
+			// without custom_auth, while the agents re-synced below use
+			// their own tokens: put the stack settings back before the
+			// litellm-secrets apply rolls LiteLLM.
+			if _, err := ensureLiteLLMSettingsFn(cfg, u); err != nil {
+				u.Warnf("Could not update the restored LiteLLM config (metrics, per-caller keys): %v", err)
+				u.Dim("  Retry with: obol stack up")
+			}
+		case "litellm-secrets.json":
 			syncRestoredMasterKey(cfg, data, u)
 		}
 	}
 }
+
+// ensureLiteLLMSettingsFn is swappable for tests.
+var ensureLiteLLMSettingsFn = model.EnsureLiveLiteLLMSettings
 
 // syncRestoredMasterKey makes the stack's recorded LiteLLM master key follow
 // the litellm-secrets just restored, so agents re-rendered after the import

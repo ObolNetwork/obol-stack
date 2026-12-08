@@ -928,8 +928,9 @@ func TestX402VerifierRBAC_CanReadAgentAPISecrets(t *testing.T) {
 
 // TestServiceOfferControllerSecretRBAC_Scoped guards the controller's Secret
 // access against the actual code paths in internal/serviceoffercontroller.
-// The reconciler touches exactly three Secrets by name (litellm-secrets,
-// hermes-api-server, remote-signer-keystore). Disclosure/mutation verbs
+// The reconciler touches exactly four Secrets by name (litellm-secrets for
+// the purchase flow's hot model adds, hermes-api-server, litellm-client,
+// remote-signer-keystore). Disclosure/mutation verbs
 // (get/list/watch/update/patch/delete) must therefore be resourceName-scoped
 // so a compromised controller cannot read or rewrite arbitrary cluster
 // Secrets. Only `create` may be unscoped — resourceNames cannot scope create
@@ -960,6 +961,7 @@ func TestServiceOfferControllerSecretRBAC_Scoped(t *testing.T) {
 	allowedNames := map[string]bool{
 		"litellm-secrets":        true,
 		"hermes-api-server":      true,
+		"litellm-client":         true,
 		"remote-signer-keystore": true,
 	}
 
@@ -980,7 +982,7 @@ func TestServiceOfferControllerSecretRBAC_Scoped(t *testing.T) {
 			// Unscoped secrets rule: create is the only acceptable verb.
 			for v := range verbs {
 				if scopableVerbs[v] {
-					t.Errorf("serviceoffer-controller grants cluster-wide secrets:%q with no resourceNames — read/mutate surface must be scoped to the three named secrets", v)
+					t.Errorf("serviceoffer-controller grants cluster-wide secrets:%q with no resourceNames — read/mutate surface must be scoped to the named secrets", v)
 				}
 			}
 			if verbs["create"] {
@@ -992,7 +994,7 @@ func TestServiceOfferControllerSecretRBAC_Scoped(t *testing.T) {
 		// Scoped rule: every name must be one the reconciler actually uses.
 		for n := range names {
 			if !allowedNames[n] {
-				t.Errorf("serviceoffer-controller secrets rule references unexpected resourceName %q (reconciler only touches litellm-secrets, hermes-api-server, remote-signer-keystore)", n)
+				t.Errorf("serviceoffer-controller secrets rule references unexpected resourceName %q (reconciler only touches litellm-secrets, hermes-api-server, litellm-client, remote-signer-keystore)", n)
 			}
 			if verbs["get"] {
 				readNames[n] = true
@@ -1025,12 +1027,12 @@ func TestServiceOfferControllerSecretRBAC_Scoped(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"litellm-secrets", "hermes-api-server", "remote-signer-keystore"} {
+	for _, name := range []string{"litellm-secrets", "hermes-api-server", "litellm-client", "remote-signer-keystore"} {
 		if !readNames[name] {
 			t.Errorf("serviceoffer-controller must retain resourceName-scoped secrets:get on %s", name)
 		}
 	}
-	for _, name := range []string{"hermes-api-server", "remote-signer-keystore"} {
+	for _, name := range []string{"hermes-api-server", "litellm-client", "remote-signer-keystore"} {
 		if !deleteNames[name] {
 			// tearDownAgent (agent.go) deletes these on Agent CR deletion.
 			// Without delete the teardown 403s, the finalizer never clears,
