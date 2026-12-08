@@ -70,7 +70,7 @@ release and keeps it across upgrades, e.g.:
 
   silver:
     image:
-      tag: v0.1.0-alpha.26
+      tag: v0.1.0-alpha.27
 
 An upgrade that cannot reuse the existing data (Silver before alpha.18 to
 alpha.18 or later) asks first and prints the resync steps; without a

@@ -416,8 +416,11 @@ func Down(cfg *config.Config, u *ui.UI, skipConfirm bool) error {
 		return nil
 	}
 
-	// Stop the DNS resolver container
-	dns.Stop()
+	// Stop the DNS resolver container, unless another obol stack on this
+	// machine still relies on it.
+	if others := otherObolClustersFn(stackID); len(others) == 0 {
+		dns.Stop()
+	}
 
 	return backend.Down(cfg, u, stackID)
 }
@@ -481,9 +484,16 @@ func Purge(cfg *config.Config, u *ui.UI, force, skipConfirm bool) error {
 	// Docker's predefined CIDR pool over repeated dev cycles.
 	reclaimLeakedDevK3dNetworks(u)
 
-	// Stop DNS resolver and remove system resolver config
-	dns.Stop()
-	dns.RemoveSystemResolver()
+	// Stop the DNS resolver and remove the system resolver config and the
+	// /etc/hosts block. They are shared by every obol stack on this
+	// machine (all of them answer obol.stack), so keep them while another
+	// one is still there.
+	if others := otherObolClustersFn(stackID); len(others) > 0 {
+		u.Infof("Kept the obol.stack DNS resolver and /etc/hosts entries: still used by %s", strings.Join(others, ", "))
+	} else {
+		dns.Stop()
+		dns.RemoveSystemResolver()
+	}
 
 	// Remove stack config directory
 	if err := os.RemoveAll(cfg.ConfigDir); err != nil {
@@ -1861,8 +1871,21 @@ func reclaimLeakedDevK3dNetworks(u *ui.UI) {
 		return
 	}
 
+	// `docker network inspect` lists only running containers, so a stopped
+	// cluster's network would look leaked. Keep the network of every k3d
+	// cluster that still has containers, running or not (`docker ps -a`).
+	clusters, err := exec.Command("docker", "ps", "-a", "--filter", "label=k3d.cluster",
+		"--format", `{{.Label "k3d.cluster"}}`).Output()
+	if err != nil {
+		return // can't tell which clusters exist: reclaim nothing
+	}
+	existing := existingK3dClusters(string(clusters))
+
 	reclaimed := 0
 	for _, network := range networks {
+		if existing[strings.TrimPrefix(network, "k3d-")] {
+			continue
+		}
 		inspect, err := exec.Command("docker", "network", "inspect", network,
 			"--format", `{{range .Containers}}{{.Name}}{{"\n"}}{{end}}`).Output()
 		if err != nil {
@@ -1887,6 +1910,16 @@ func reclaimLeakedDevK3dNetworks(u *ui.UI) {
 	}
 }
 
+// existingK3dClusters is the set of k3d cluster names with at least one
+// container (running or stopped), from `docker ps -a` k3d.cluster labels.
+func existingK3dClusters(labels string) map[string]bool {
+	set := map[string]bool{}
+	for name := range strings.FieldsSeq(labels) {
+		set[name] = true
+	}
+	return set
+}
+
 // hasLiveK3dCluster returns true if any container name on the network
 // looks like a k3d cluster node — `*-serverlb` or `*-server-<N>`.
 func hasLiveK3dCluster(containers []string) bool {
@@ -1901,4 +1934,29 @@ func hasLiveK3dCluster(containers []string) bool {
 		}
 	}
 	return false
+}
+
+// otherObolClustersFn lists the obol k3d clusters on this machine other than
+// stackID's (from the k3d.cluster container label). Swappable for tests.
+var otherObolClustersFn = func(stackID string) []string {
+	out, err := exec.Command("docker", "ps", "-a", "--filter", "label=k3d.cluster",
+		"--format", `{{.Label "k3d.cluster"}}`).Output()
+	if err != nil {
+		return nil
+	}
+	return otherObolClusters(string(out), stackID)
+}
+
+func otherObolClusters(labels, stackID string) []string {
+	self := "obol-stack-" + stackID
+	seen := map[string]bool{}
+	var others []string
+	for name := range strings.FieldsSeq(labels) {
+		if !strings.HasPrefix(name, "obol-stack-") || name == self || seen[name] {
+			continue
+		}
+		seen[name] = true
+		others = append(others, name)
+	}
+	return others
 }
