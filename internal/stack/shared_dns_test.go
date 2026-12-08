@@ -23,3 +23,21 @@ func TestOtherObolClusters(t *testing.T) {
 		t.Fatalf("no clusters: others = %v", got)
 	}
 }
+
+// A stopped cluster keeps its containers (docker ps -a), so its network must
+// not be reclaimed: `stack up` would fail with "network ... not found".
+func TestExistingK3dClusters_KeepsStoppedClustersNetwork(t *testing.T) {
+	// One label line per container: a stopped cluster's server + serverlb.
+	existing := existingK3dClusters(strings.Join([]string{
+		"obol-stack-holy-gopher", "obol-stack-holy-gopher", // server + serverlb
+		"obol-stack-content-ray",
+	}, "\n"))
+	for _, network := range []string{"k3d-obol-stack-holy-gopher", "k3d-obol-stack-content-ray"} {
+		if !existing[strings.TrimPrefix(network, "k3d-")] {
+			t.Errorf("%s would be reclaimed although its cluster still exists", network)
+		}
+	}
+	if existing["obol-stack-dear-kitten"] {
+		t.Error("a purged cluster counted as existing")
+	}
+}

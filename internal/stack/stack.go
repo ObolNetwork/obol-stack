@@ -1852,8 +1852,21 @@ func reclaimLeakedDevK3dNetworks(u *ui.UI) {
 		return
 	}
 
+	// `docker network inspect` lists only running containers, so a stopped
+	// cluster's network would look leaked. Keep the network of every k3d
+	// cluster that still has containers, running or not (`docker ps -a`).
+	clusters, err := exec.Command("docker", "ps", "-a", "--filter", "label=k3d.cluster",
+		"--format", `{{.Label "k3d.cluster"}}`).Output()
+	if err != nil {
+		return // can't tell which clusters exist: reclaim nothing
+	}
+	existing := existingK3dClusters(string(clusters))
+
 	reclaimed := 0
 	for _, network := range networks {
+		if existing[strings.TrimPrefix(network, "k3d-")] {
+			continue
+		}
 		inspect, err := exec.Command("docker", "network", "inspect", network,
 			"--format", `{{range .Containers}}{{.Name}}{{"\n"}}{{end}}`).Output()
 		if err != nil {
@@ -1876,6 +1889,16 @@ func reclaimLeakedDevK3dNetworks(u *ui.UI) {
 	if reclaimed > 0 {
 		u.Infof("Reclaimed %d leaked dev registry network(s)", reclaimed)
 	}
+}
+
+// existingK3dClusters is the set of k3d cluster names with at least one
+// container (running or stopped), from `docker ps -a` k3d.cluster labels.
+func existingK3dClusters(labels string) map[string]bool {
+	set := map[string]bool{}
+	for name := range strings.FieldsSeq(labels) {
+		set[name] = true
+	}
+	return set
 }
 
 // hasLiveK3dCluster returns true if any container name on the network
