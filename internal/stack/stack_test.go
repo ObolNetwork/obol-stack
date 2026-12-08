@@ -677,7 +677,7 @@ model_list:
       model: "anthropic/claude-sonnet-4-5-20250929"
 `
 
-	merged, err := mergeLiteLLMConfig(current, previous)
+	merged, err := mergeLiteLLMConfig(current, previous, false)
 	if err != nil {
 		t.Fatalf("mergeLiteLLMConfig: %v", err)
 	}
@@ -721,7 +721,7 @@ model_list:
       api_key: "custom"
 `
 
-	merged, err := mergeLiteLLMConfig(current, previous)
+	merged, err := mergeLiteLLMConfig(current, previous, false)
 	if err != nil {
 		t.Fatalf("mergeLiteLLMConfig: %v", err)
 	}
@@ -760,7 +760,7 @@ litellm_settings:
   drop_params: true
 `
 
-	merged, err := mergeLiteLLMConfig(old, old)
+	merged, err := mergeLiteLLMConfig(old, old, false)
 	if err != nil {
 		t.Fatalf("mergeLiteLLMConfig: %v", err)
 	}
@@ -782,7 +782,7 @@ litellm_settings:
 		t.Fatalf("merged config is missing Prometheus settings:\n%s", merged)
 	}
 
-	again, err := mergeLiteLLMConfig(merged, merged)
+	again, err := mergeLiteLLMConfig(merged, merged, false)
 	if err != nil {
 		t.Fatalf("second merge: %v", err)
 	}
@@ -1676,5 +1676,27 @@ func TestSyncDefaults_AppliesChartCRDsBeforeSync_SourceGuard(t *testing.T) {
 	// Repos first (helm show crds needs the chart repos), then CRDs, then sync.
 	if repos > crds || crds > sync {
 		t.Fatalf("wrong order: repos=%d crds=%d sync=%d", repos, crds, sync)
+	}
+}
+
+func TestMergeLiteLLMConfig_AuthSettingsOnlyWithDeployedHook(t *testing.T) {
+	old := "model_list: []\ngeneral_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
+
+	without, err := mergeLiteLLMConfig(old, old, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(without, "custom_auth") {
+		t.Fatalf("auth settings added without the hook:\n%s", without)
+	}
+
+	with, err := mergeLiteLLMConfig(old, old, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"custom_auth: obol_auth.user_api_key_auth", "custom_auth_run_common_checks: true", "master_key: os.environ/LITELLM_MASTER_KEY"} {
+		if !strings.Contains(with, want) {
+			t.Errorf("merged config missing %q:\n%s", want, with)
+		}
 	}
 }

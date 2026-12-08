@@ -12,6 +12,8 @@ LiteLLM lives in the `llm` namespace, port 4000. Agents and skills in other name
 |---|---|---|
 | `litellm-config` | ConfigMap | `config.yaml` with `model_list` |
 | `litellm-secrets` | Secret | `LITELLM_MASTER_KEY`, provider keys |
+| `litellm-auth` | ConfigMap | `obol_auth.py`, the `custom_auth` per-caller key hook (source: `base/files/obol_auth.py`) |
+| `litellm-clients` | ConfigMap | agent token registrations (`agent-<ns>.json`, `hermes-<id>.json`); agents use their own token, never the master key |
 | `litellm` | Deployment | `ghcr.io/obolnetwork/litellm-fork:<tag>`, port 4000 |
 | `litellm` | Service | `litellm.llm.svc.cluster.local:4000` |
 | `ollama` | Service (ExternalName) | host Ollama, port 11434 |

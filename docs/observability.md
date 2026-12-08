@@ -626,9 +626,10 @@ without extra tooling.
   model names, upstream URLs and token counts, no keys. (A paid offer with
   `--upstream litellm` already forwards paid requests with the master key, so
   its public surface is unchanged.)
-- **Versions.** Works on the pinned fork image (upstream v1.87) and on v1.105:
-  the callback is not licence-gated in either, and both emit the same metric
-  names and label sets with this config. Checked by running both fork
+- **Versions.** The pinned fork image is upstream v1.112.1 (fork `main`
+  `7b94eda`, image `sha-7b94eda`). The config was also checked on v1.87 and
+  v1.105: the callback is not licence-gated in any of them, and all emit the
+  same metric names and label sets with this config. Checked by running both fork
   sources against fake upstreams, scraping them with Prometheus and evaluating
   the rules and dashboard queries.
 
@@ -638,23 +639,27 @@ without extra tooling.
 LiteLLM metric becomes a no-op. `include_labels` trims each one to bounded
 labels. LiteLLM rejects the whole callback (no metrics at all) if a group
 names a label the metric does not have, so the groups use only labels present
-in both v1.87 and v1.105.
+in both v1.105 (the previous Obol fork image) and v1.112 (the shipped one).
 
 | Metric | Type | Labels kept |
 |---|---|---|
 | `litellm_llm_api_time_to_first_token_metric` | histogram (s) | `model`, `requested_model`, `model_id` |
 | `litellm_llm_api_latency_metric` | histogram (s) | same |
 | `litellm_request_total_latency_metric` | histogram (s) | same |
-| `litellm_input_tokens_metric_total`, `litellm_output_tokens_metric_total` | counter | same |
-| `litellm_deployment_total_requests_total`, `litellm_deployment_success_responses_total` | counter | `requested_model`, `litellm_model_name`, `model_id`, `api_base`, `api_provider` |
-| `litellm_deployment_failure_responses_total` | counter | above + `exception_status`, `exception_class` |
+| `litellm_input_tokens_metric_total`, `litellm_output_tokens_metric_total` | counter | same + `api_key_alias` |
+| `litellm_deployment_total_requests_total`, `litellm_deployment_success_responses_total` | counter | `requested_model`, `litellm_model_name`, `model_id`, `api_base`, `api_provider`, `api_key_alias` |
+| `litellm_deployment_failure_responses_total` | counter | `requested_model`, `litellm_model_name`, `model_id`, `api_base`, `api_provider`, `exception_status`, `exception_class` |
 | `litellm_deployment_state` | gauge (0 ok, 1 partial, 2 down) | `litellm_model_name`, `model_id`, `api_base`, `api_provider` |
 | `litellm_llm_api_failed_requests_metric_total` | counter | `model`, `model_id` |
 | `litellm_proxy_failed_requests_metric_total` | counter | `requested_model`, `exception_status`, `exception_class`, `route` |
 
-Dropped everywhere: `hashed_api_key`, `api_key_alias`, `team`, `team_alias`,
-`end_user`, `user`, `user_email`, `client_ip`, `user_agent`
-(`TestLiteLLMObservabilityDropsCallerLabels`).
+Dropped everywhere: `hashed_api_key`, `team`, `team_alias`, `end_user`,
+`user`, `user_email`, `client_ip`, `user_agent`
+(`TestLiteLLMObservabilityDropsCallerLabels`). `api_key_alias` is kept on the
+token and request counters only: it names the caller's LiteLLM token
+(the sub-agent's namespace, `hermes-<id>` for a host-managed Hermes,
+`None` for master-key calls), one value per agent, so per-agent usage is
+`sum by (api_key_alias) (rate(litellm_output_tokens_metric_total[5m]))`.
 
 Label meanings:
 

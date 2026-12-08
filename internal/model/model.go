@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1620,25 +1621,40 @@ func patchLiteLLMConfig(kubectlBinary, kubeconfigPath string, entries []ModelEnt
 	return writeLiteLLMConfig(kubectlBinary, kubeconfigPath, &litellmConfig)
 }
 
-// EnsureLiveLiteLLMObservability adds the Prometheus settings to the live
-// litellm-config ConfigMap when they are missing (never overriding operator
-// values) and restarts LiteLLM so it loads them. Every path that re-syncs the
-// base chart over an existing stack must call it: the chart keeps the live
-// config.yaml, so this is the only way older stacks gain the settings.
-// Returns whether the ConfigMap changed.
-func EnsureLiveLiteLLMObservability(cfg *config.Config, u *ui.UI) (bool, error) {
+// EnsureLiveLiteLLMSettings brings the live litellm-config ConfigMap up to
+// the stack's settings and restarts LiteLLM so it loads them: the Prometheus
+// settings are filled in when missing (never overriding operator values) and
+// the per-caller key hook (custom_auth) is enforced. Every path that re-syncs
+// the base chart over an existing stack must call it after the sync: the
+// chart keeps the live config.yaml, so this is the only way older stacks gain
+// the settings, and only a synced chart ships the hook the auth settings
+// load. Returns whether the ConfigMap changed.
+func EnsureLiveLiteLLMSettings(cfg *config.Config, u *ui.UI) (bool, error) {
 	kubectlBinary := cfg.ToolPath("kubectl")
 	kubeconfigPath := filepath.Join(cfg.ConfigDir, "kubeconfig.yaml")
 
-	changed, err := ensureObservabilityInConfigMap(kubectlBinary, kubeconfigPath)
+	changed, err := ensureStackSettingsInConfigMap(kubectlBinary, kubeconfigPath)
 	if err != nil || !changed {
 		return changed, err
 	}
 
-	return true, RestartLiteLLM(cfg, u, "Prometheus metrics settings")
+	return true, RestartLiteLLM(cfg, u, "metrics and per-caller key settings")
 }
 
-func ensureObservabilityInConfigMap(kubectlBinary, kubeconfigPath string) (bool, error) {
+// LiteLLMAuthHookDeployed reports whether the live litellm Deployment ships
+// the custom_auth hook (its pod template mounts ConfigMap litellm-auth).
+// The auth settings may only be added to litellm-config when it does: pods
+// copy config.yaml at start and come from that template, so an older
+// template (base sync failed, or a hand-edited llm.yaml kept by the defaults
+// refresh) would start LiteLLM with custom_auth and no hook, and LiteLLM
+// would not come up.
+func LiteLLMAuthHookDeployed(kubectlBinary, kubeconfigPath string) bool {
+	out, err := kubectl.Output(kubectlBinary, kubeconfigPath,
+		"get", "deployment", "litellm", "-n", namespace, "-o", "jsonpath={.spec.template.spec.volumes[*].name}")
+	return err == nil && slices.Contains(strings.Fields(out), "litellm-auth")
+}
+
+func ensureStackSettingsInConfigMap(kubectlBinary, kubeconfigPath string) (bool, error) {
 	raw, err := kubectl.Output(kubectlBinary, kubeconfigPath,
 		"get", "configmap", configMapName, "-n", namespace, "-o", "jsonpath={.data.config\\.yaml}")
 	if err != nil {
@@ -1654,7 +1670,9 @@ func ensureObservabilityInConfigMap(kubectlBinary, kubeconfigPath string) (bool,
 		return false, fmt.Errorf("parse LiteLLM config: %w", err)
 	}
 
-	if !EnsureLiteLLMObservability(&litellmConfig) {
+	observability := EnsureLiteLLMObservability(&litellmConfig)
+	auth := LiteLLMAuthHookDeployed(kubectlBinary, kubeconfigPath) && EnsureLiteLLMAuth(&litellmConfig)
+	if !observability && !auth {
 		return false, nil
 	}
 

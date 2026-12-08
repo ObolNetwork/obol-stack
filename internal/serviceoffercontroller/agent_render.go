@@ -46,8 +46,9 @@ func agentLabels(name string) map[string]string {
 }
 
 // agentManifests returns the K8s primitives the controller must apply to
-// realise an Agent CR. Caller wires litellmKey (the cluster master key)
-// into the Hermes config so the agent can route inference; apiKey is the
+// realise an Agent CR. Caller wires litellmKey (the agent's own LiteLLM
+// token, limited to its pinned model) into the Hermes config so the agent
+// can route inference; apiKey is the
 // per-agent API server bearer token. Both are passed in by the caller so
 // the renderer stays testable without secret-reading side effects.
 //

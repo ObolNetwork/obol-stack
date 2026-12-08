@@ -306,6 +306,16 @@ func Up(cfg *config.Config, u *ui.UI, wildcardDNS, resetDefaults bool) error {
 		return fmt.Errorf("failed to write kubeconfig: %w", err)
 	}
 
+	// Stacks from before v0.19 still use the guessable sk-obol-<stackID>
+	// master key. Agents now authenticate with their own LiteLLM tokens
+	// (re-rendered later in this run), so it can be replaced; the refresh
+	// below renders the new key into litellm-secrets.
+	if rotated, err := stackdefaults.RotateLegacyLiteLLMMasterKey(cfg, stackID); err != nil {
+		u.Warnf("Could not rotate the legacy LiteLLM master key: %v", err)
+	} else if rotated {
+		u.Info("Rotating the legacy LiteLLM master key (derivable from the stack ID) to a random one")
+	}
+
 	// Hand-edits to the defaults tree survive a refresh (the new default is
 	// set aside and reported); --reset-defaults takes the shipped defaults,
 	// backing edited files up first.
@@ -677,10 +687,11 @@ func syncDefaults(cfg *config.Config, u *ui.UI, kubeconfigPath string, dataDir s
 		}
 	}
 	if !restoredLiteLLMConfig {
-		// The restore above adds the Prometheus settings when it runs; this
-		// covers a missing snapshot (and is a no-op when they are present).
-		if _, err := model.EnsureLiveLiteLLMObservability(cfg, u); err != nil {
-			u.Warnf("LiteLLM metrics stay off: could not add the Prometheus settings to its config: %v", err)
+		// The restore above adds the Prometheus and per-caller key settings
+		// when it runs; this covers a missing snapshot (and is a no-op when
+		// they are present).
+		if _, err := model.EnsureLiveLiteLLMSettings(cfg, u); err != nil {
+			u.Warnf("Could not update the LiteLLM config (metrics, per-caller keys): %v", err)
 			u.Dim("  Retry with: obol stack up")
 		}
 	}
@@ -1729,7 +1740,10 @@ func restoreLiteLLMConfig(cfg *config.Config, kubeconfigPath, raw string) (bool,
 	if currentRaw, err := kubectl.Output(kubectlBinary, kubeconfigPath,
 		"get", "configmap", "litellm-config", "-n", "llm", "-o", "jsonpath={.data.config\\.yaml}"); err == nil && strings.TrimSpace(currentRaw) != "" {
 		current = currentRaw
-		merged, err := mergeLiteLLMConfig(current, raw)
+		// Also called from the helmfile-failure path: only add the auth
+		// settings when the live litellm pod template ships the hook.
+		withAuth := model.LiteLLMAuthHookDeployed(kubectlBinary, kubeconfigPath)
+		merged, err := mergeLiteLLMConfig(current, raw, withAuth)
 		if err != nil {
 			return false, err
 		}
@@ -1746,7 +1760,7 @@ func restoreLiteLLMConfig(cfg *config.Config, kubeconfigPath, raw string) (bool,
 	return true, kubectl.ApplyServerSideForceConflicts(kubectlBinary, kubeconfigPath, manifest, kubectl.FieldManagerObol)
 }
 
-func mergeLiteLLMConfig(currentRaw, previousRaw string) (string, error) {
+func mergeLiteLLMConfig(currentRaw, previousRaw string, withAuth bool) (string, error) {
 	var current model.LiteLLMConfig
 	if err := yaml.Unmarshal([]byte(currentRaw), &current); err != nil {
 		return "", fmt.Errorf("parse current LiteLLM config: %w", err)
@@ -1781,8 +1795,13 @@ func mergeLiteLLMConfig(currentRaw, previousRaw string) (string, error) {
 	}
 	// Existing stacks keep their live config across upgrades (llm.yaml
 	// renders it via lookup), so this is where they gain the Prometheus
-	// settings. A change here makes syncDefaults restart LiteLLM once.
+	// and per-caller key settings (the latter only once the litellm pod
+	// template ships the hook: withAuth). A change here makes syncDefaults
+	// restart LiteLLM once.
 	model.EnsureLiteLLMObservability(&current)
+	if withAuth {
+		model.EnsureLiteLLMAuth(&current)
+	}
 
 	merged, err := yaml.Marshal(&current)
 	if err != nil {

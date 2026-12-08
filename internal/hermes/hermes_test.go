@@ -184,7 +184,7 @@ func TestGenerateConfig_PrimaryIsRoundTrippable(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := generateConfig(testConfig(t), tc.primary)
+			raw, err := generateConfig(tc.primary, "test-litellm-token")
 			if err != nil {
 				t.Fatalf("generateConfig: %v", err)
 			}
@@ -207,7 +207,7 @@ func TestGenerateConfig_ContextEnvKnobs(t *testing.T) {
 	t.Setenv("OBOL_LLM_CONTEXT_LENGTH", "65536")
 	t.Setenv("OBOL_LLM_MAX_TOKENS", "8192")
 
-	raw, err := generateConfig(testConfig(t), "qwen36-nvfp4")
+	raw, err := generateConfig("qwen36-nvfp4", "test-litellm-token")
 	if err != nil {
 		t.Fatalf("generateConfig() error = %v", err)
 	}
@@ -232,7 +232,7 @@ func TestGenerateConfig_ContextEnvKnobsAbsent(t *testing.T) {
 	t.Setenv("OBOL_LLM_CONTEXT_LENGTH", "")
 	t.Setenv("OBOL_LLM_MAX_TOKENS", "not-a-number")
 
-	raw, err := generateConfig(testConfig(t), "qwen36-nvfp4")
+	raw, err := generateConfig("qwen36-nvfp4", "test-litellm-token")
 	if err != nil {
 		t.Fatalf("generateConfig() error = %v", err)
 	}
@@ -251,7 +251,7 @@ func TestGenerateConfig_ContextEnvKnobsAbsent(t *testing.T) {
 }
 
 func TestGenerateConfig_UsesLiteLLMCustomProvider(t *testing.T) {
-	raw, err := generateConfig(testConfig(t), "gpt-5.2")
+	raw, err := generateConfig("gpt-5.2", "test-litellm-token")
 	if err != nil {
 		t.Fatalf("generateConfig() error = %v", err)
 	}
@@ -278,8 +278,8 @@ func TestGenerateConfig_UsesLiteLLMCustomProvider(t *testing.T) {
 		t.Fatalf("model.base_url = %#v", got)
 	}
 
-	if got := modelCfg["api_key"]; got != "sk-obol-test-cluster" {
-		t.Fatalf("model.api_key = %#v, want stack-derived LiteLLM key", got)
+	if got := modelCfg["api_key"]; got != "test-litellm-token" {
+		t.Fatalf("model.api_key = %#v, want the instance's own LiteLLM token", got)
 	}
 
 	terminalCfg, ok := cfg["terminal"].(map[string]any)
@@ -707,7 +707,7 @@ func mkdirInstance(t *testing.T, cfg *config.Config, id string) {
 }
 
 func TestGenerateConfig_PayAgentTerminalNoTirithAllowlist(t *testing.T) {
-	raw, err := generateConfig(testConfig(t), "claude-sonnet-4-6")
+	raw, err := generateConfig("claude-sonnet-4-6", "test-litellm-token")
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
 	}
@@ -739,7 +739,7 @@ func TestMergePreservedHermesConfigKeys_UnionsAllowlist(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), existing, 0o600); err != nil {
 		t.Fatalf("write existing config: %v", err)
 	}
-	generated, err := generateConfig(cfg, "claude-sonnet-4-6")
+	generated, err := generateConfig("claude-sonnet-4-6", "test-litellm-token")
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
 	}
