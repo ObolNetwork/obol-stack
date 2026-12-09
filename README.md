@@ -409,7 +409,7 @@ Install arbitrary Helm charts as managed applications — useful for running ups
 ```bash
 # Install (repo names: your local helm repos, the built-in "obol" alias, then ArtifactHub)
 obol app install bitnami/redis
-obol app install obol/dv-pod@0.24.0 --name dv-pod --id hoodi --set network=hoodi
+obol app install obol/dv-pod@0.25.0 --name dv-pod --id hoodi --set network=hoodi
 
 # With specific version
 obol app install bitnami/postgresql@15.0.0
@@ -423,7 +423,7 @@ obol app sync
 obol app sync postgresql/eager-fox
 
 # Move to another chart version (edits helmfile.yaml, then syncs)
-obol app upgrade dv-pod/hoodi --version 0.24.0
+obol app upgrade dv-pod/hoodi --version 0.25.0
 
 # List and manage
 obol app list

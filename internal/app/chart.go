@@ -50,7 +50,7 @@ func ParseChartReference(ref string) (*ChartReference, error) {
 			"  URL:        https://charts.bitnami.com/bitnami/redis-19.0.0.tgz\n"+
 			"  Repo/Chart: bitnami/redis or bitnami/redis@19.0.0\n"+
 			"  OCI:        oci://registry-1.docker.io/bitnamicharts/redis\n"+
-			"  Local:      ./charts/dv-pod, /abs/path/dv-pod or ./dv-pod-0.24.0.tgz\n\n"+
+			"  Local:      ./charts/dv-pod, /abs/path/dv-pod or ./dv-pod-0.25.0.tgz\n\n"+
 			"Find charts at https://artifacthub.io", ref)
 	}
 }

@@ -16,7 +16,7 @@ The namespace and the helm release both default to `<name>-<id>`; `--namespace` 
 ## Install
 
 ```bash
-obol app install obol/dv-pod@0.24.0 --name dv-pod --id hoodi --set network=hoodi --values my-dv.yaml
+obol app install obol/dv-pod@0.25.0 --name dv-pod --id hoodi --set network=hoodi --values my-dv.yaml
 obol app install bitnami/redis --set auth.enabled=false
 obol app install oci://registry-1.docker.io/bitnamicharts/redis --name cache --id prod
 ```
@@ -132,7 +132,7 @@ A pod whose containers have started is never deleted, even if it isn't Ready: ch
 ## Upgrade the chart
 
 ```bash
-obol app upgrade dv-pod/hoodi --version 0.24.0
+obol app upgrade dv-pod/hoodi --version 0.25.0
 ```
 
 `obol app upgrade`:
@@ -194,8 +194,10 @@ obol app secret list dv-pod/hoodi
 
 Install a dv-pod with `obol app` and change it only through values.yaml plus `obol app sync`. Always pass `--set network=<network>`: the chart's stack example defaults to `network: mainnet`.
 
+**Hoodi needs dv-pod 0.25.0 or later.** Hoodi forks to Gloas at epoch 143616 (2026-12-15 19:12:24 UTC), and every node of a hoodi cluster must run charon v2.0.0-rc5 or newer by then. dv-pod 0.25.0 picks charon v2.0.0-rc6 and Gloas-ready validator clients for `network: hoodi`. To move an existing deployment: `obol app upgrade dv-pod/hoodi --version 0.25.0`. If you pinned `image.tag` in its values.yaml, remove the pin (a v1 tag on hoodi now fails the render).
+
 ```bash
-obol app install obol/dv-pod@0.24.0 --name dv-pod --id hoodi \
+obol app install obol/dv-pod@0.25.0 --name dv-pod --id hoodi \
   --set network=hoodi --set charon.operatorAddress=0xYOUR_OPERATOR_ADDRESS
 obol app sync dv-pod/hoodi
 ```
@@ -211,7 +213,7 @@ The chart's `values-examples/obol-stack.yaml` is the starting point. It turns on
 - the next step (below) reuses the same ENR Secret, so the ENR you shared stays valid.
 
 ```bash
-obol app install obol/dv-pod@0.24.0 --name dv-pod --id hoodi --set network=hoodi --set mode=enr
+obol app install obol/dv-pod@0.25.0 --name dv-pod --id hoodi --set network=hoodi --set mode=enr
 obol app sync dv-pod/hoodi
 ```
 

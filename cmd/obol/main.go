@@ -296,7 +296,7 @@ func newRootCommand(cfg *config.Config) *cli.Command {
 Supported chart reference formats:
   repo/chart          A local helm repo alias (obol helm repo list), the
                       built-in alias "obol" (Obol's chart repo), else ArtifactHub
-  repo/chart@version  Specific version (e.g., obol/dv-pod@0.24.0)
+  repo/chart@version  Specific version (e.g., obol/dv-pod@0.25.0)
   https://.../*.tgz   Direct URL to chart archive
   oci://...           OCI registry reference
   ./dir, ../dir, /abs/dir, ~/dir
@@ -318,7 +318,7 @@ app doesn't manage is refused unless --adopt; to take over a dv-pod installed
 with helm: --namespace dv-pod --release my-dv-pod --adopt.
 
 Examples:
-  obol app install obol/dv-pod@0.24.0 --name dv-pod --id hoodi --set network=hoodi --values my-dv.yaml
+  obol app install obol/dv-pod@0.25.0 --name dv-pod --id hoodi --set network=hoodi --values my-dv.yaml
   obol app install ~/helm-charts/charts/dv-pod --id hoodi-test --set network=hoodi
   obol app install bitnami/redis
   obol app install https://charts.bitnami.com/bitnami/redis-19.0.0.tgz
@@ -452,7 +452,7 @@ chart at its path, reports the deployed and new Chart.yaml versions, and syncs.
 --version on a local app is only accepted when it equals that Chart.yaml version.
 
 Examples:
-  obol app upgrade dv-pod/hoodi --version 0.24.0
+  obol app upgrade dv-pod/hoodi --version 0.25.0
   obol app upgrade dv-pod/hoodi-test`,
 						Flags: []cli.Flag{
 							&cli.StringFlag{
