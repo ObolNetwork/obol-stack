@@ -51,7 +51,7 @@ releases:
     namespace: monitoring
     createNamespace: true
     chart: prometheus-community/kube-prometheus-stack
-    version: 94.1.0
+    version: 94.7.1
     values:
       - ./values/monitoring.yaml.gotmpl
 
@@ -82,7 +82,7 @@ releases:
     namespace: traefik
     createNamespace: true
     chart: traefik/traefik
-    version: 43.0.0
+    version: 43.2.0
     # The metrics ServiceMonitor below needs the monitoring.coreos.com CRDs;
     # the Gateway/GatewayClass the chart renders need the Gateway API CRDs.
     needs:
