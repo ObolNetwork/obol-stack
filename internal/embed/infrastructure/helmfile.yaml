@@ -97,7 +97,7 @@ releases:
       # chart 43+ (ListenerSet RBAC).
       - image:
           # renovate: datasource=docker depName=traefik
-          tag: v3.8.0
+          tag: v3.8.2
       # Drop request headers whose names alias another header (X_Verified_Wallet,
       # X.Verified.Wallet, ...). The x402 ForwardAuth middlewares overwrite
       # the dash form of identity headers (X-Verified-Wallet, X-Payment-Payer)
