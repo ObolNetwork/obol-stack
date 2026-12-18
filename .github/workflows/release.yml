@@ -8,12 +8,13 @@
 #   - SHA256SUMS in sha256sum format (obolup.sh verifies binaries against it)
 #   - deb + rpm packages (linux amd64/arm64)
 #   - Homebrew formula pushed to ObolNetwork/homebrew-tap (stable tags only,
-#     and only when the HOMEBREW_TAP_GITHUB_TOKEN secret is configured — a
-#     fine-grained token with contents:write on the tap repo only).
-#     The current token was created 2026-12-03 and EXPIRES ~2027-12-04.
-#     Renew it before then (same scope; `gh secret set
-#     HOMEBREW_TAP_GITHUB_TOKEN -R ObolNetwork/obol-stack`). The "Decide
-#     goreleaser args" step reads the real expiry from GitHub on every
+#     and only when the HOMEBREW_TAP_GITHUB_TOKEN secret is configured in
+#     the production environment — a fine-grained token with contents:write
+#     on the tap repo only).
+#     The token belongs to obol-platform and is in 1Password as
+#     HOMEBREW_TAP_GITHUB_TOKEN. Renew it before it expires (same scope; `gh secret set
+#     HOMEBREW_TAP_GITHUB_TOKEN --env production -R ObolNetwork/obol-stack`).
+#     The "Decide goreleaser args" step reads the real expiry from GitHub on every
 #     release and warns from 30 days out; a dead token skips Homebrew
 #     instead of failing the release.
 #
@@ -90,6 +91,8 @@ jobs:
     name: Build and release (goreleaser)
     needs: [verify-release-images]
     runs-on: ubuntu-latest
+    # HOMEBREW_TAP_GITHUB_TOKEN is in this environment. Only main and v* tags can use it.
+    environment: production
 
     steps:
       - name: Checkout code
@@ -122,14 +125,14 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               https://api.github.com/repos/ObolNetwork/homebrew-tap || echo 000)
             if [ "$code" != "200" ]; then
-              echo "::warning::HOMEBREW_TAP_GITHUB_TOKEN cannot read ObolNetwork/homebrew-tap (HTTP $code; expired or revoked?) — skipping Homebrew tap publish. Renew it: gh secret set HOMEBREW_TAP_GITHUB_TOKEN -R ObolNetwork/obol-stack"
+              echo "::warning::HOMEBREW_TAP_GITHUB_TOKEN cannot read ObolNetwork/homebrew-tap (HTTP $code; expired or revoked?) — skipping Homebrew tap publish. Renew it: gh secret set HOMEBREW_TAP_GITHUB_TOKEN --env production -R ObolNetwork/obol-stack"
               ARGS="$ARGS --skip=homebrew"
             else
               expiry=$(grep -i '^github-authentication-token-expiration:' "$headers" | cut -d' ' -f2- | tr -d '\r')
               if [ -n "$expiry" ]; then
                 days=$(( ($(date -d "$expiry" +%s) - $(date +%s)) / 86400 ))
                 if [ "$days" -le 30 ]; then
-                  echo "::warning::HOMEBREW_TAP_GITHUB_TOKEN expires in $days days ($expiry). Renew it: gh secret set HOMEBREW_TAP_GITHUB_TOKEN -R ObolNetwork/obol-stack"
+                  echo "::warning::HOMEBREW_TAP_GITHUB_TOKEN expires in $days days ($expiry). Renew it: gh secret set HOMEBREW_TAP_GITHUB_TOKEN --env production -R ObolNetwork/obol-stack"
                 else
                   echo "HOMEBREW_TAP_GITHUB_TOKEN valid until $expiry ($days days)"
                 fi
